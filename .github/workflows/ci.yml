@@ -40,6 +40,19 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install curl openssl@3
 
+      - name: Install libcurl and OpenSSL (Windows)
+        # kabelweb's server half references SSL_* (its HTTP/2 TLS module) and its
+        # probe only takes the system path when vcpkg has BOTH curl and openssl,
+        # so a Windows build without these dies at link on 12 undefined symbols.
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:VCPKG_DEFAULT_HOST_TRIPLET = "x64-windows"
+          & C:\vcpkg\vcpkg.exe install --recurse curl:x64-windows openssl:x64-windows
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg install failed with exit code $LASTEXITCODE" }
+          if (-not (Test-Path C:/vcpkg/installed/x64-windows/include/curl/curl.h)) { throw "vcpkg curl is missing" }
+          if (-not (Test-Path C:/vcpkg/installed/x64-windows/include/openssl/ssl.h)) { throw "vcpkg openssl is missing" }
+
       - name: Install Zig (Linux/macOS)
         if: runner.os != 'Windows'
         shell: bash
