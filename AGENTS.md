@@ -93,3 +93,8 @@ this repo is one sharp tool.
 - An SSE handler must return `error.WouldBlock` after the handshake; the `SseManager` owns the fd from there.
 - Ownership at a seam is explicit: `Broker.send` borrows the payload, `Broker.publish` frees what it rendered.
   Mixing the two is how an "Invalid free" panic reaches production.
+- ruangsql does **not** commit its sqlite3 amalgamation (`.gitignore` says `/vendor/`, fetched by
+  `scripts/fetch-vendor-sqlite3.sh`), so a URL+hash consumer gets an empty `vendor/sqlite3/`. Linux and this Mac
+  take the system libsqlite3 path and never notice; **Windows (and a clean macOS runner) must have the
+  amalgamation in `zig-pkg/databases-*/vendor/sqlite3/` before `zig build`** — that is exactly what CI does, and
+  `zig build -Dsqlite-vendor=true` reproduces the vendored path locally in one command.

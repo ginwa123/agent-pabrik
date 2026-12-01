@@ -72,6 +72,38 @@ jobs:
           "$env:RUNNER_TEMP\zig\zig-x86_64-windows-$env:ZIG_VERSION" | Out-File -Append -FilePath $env:GITHUB_PATH
           & "$env:RUNNER_TEMP\zig\zig-x86_64-windows-$env:ZIG_VERSION\zig.exe" version
 
+      - name: Provide the sqlite3 amalgamation to the dependency (Windows)
+        # ruangsql fetches its ~10 MB amalgamation with a script instead of
+        # committing it, so a URL+hash consumer has an empty vendor/ dir. Windows
+        # has no system sqlite3 the probe accepts, so populate it before building.
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          zig build --fetch
+          $pkg = Get-ChildItem zig-pkg -Directory -Filter 'databases-*' | Select-Object -First 1
+          if (-not $pkg) { throw 'the databases package was not fetched' }
+          $url = 'https://sqlite.org/2026/sqlite-amalgamation-3540100.zip'
+          Invoke-WebRequest -Uri $url -OutFile "$env:RUNNER_TEMP\sqlite.zip"
+          Expand-Archive -Path "$env:RUNNER_TEMP\sqlite.zip" -DestinationPath "$env:RUNNER_TEMP\sqlite"
+          $source = Get-ChildItem "$env:RUNNER_TEMP\sqlite" -Directory | Select-Object -First 1
+          New-Item -ItemType Directory -Force -Path "$($pkg.FullName)\vendor\sqlite3" | Out-Null
+          Copy-Item "$($source.FullName)\sqlite3.c" "$($pkg.FullName)\vendor\sqlite3\"
+          Copy-Item "$($source.FullName)\sqlite3.h" "$($pkg.FullName)\vendor\sqlite3\"
+
+      - name: Provide the sqlite3 amalgamation to the dependency (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          zig build --fetch
+          pkg=$(ls -d zig-pkg/databases-* | head -1)
+          curl --fail --silent --show-error --location --retry 5 \
+            --output "$RUNNER_TEMP/sqlite.zip" https://sqlite.org/2026/sqlite-amalgamation-3540100.zip
+          mkdir -p "$RUNNER_TEMP/sqlite" "$pkg/vendor/sqlite3"
+          unzip -q "$RUNNER_TEMP/sqlite.zip" -d "$RUNNER_TEMP/sqlite"
+          cp "$RUNNER_TEMP"/sqlite/sqlite-amalgamation-*/sqlite3.c "$pkg/vendor/sqlite3/"
+          cp "$RUNNER_TEMP"/sqlite/sqlite-amalgamation-*/sqlite3.h "$pkg/vendor/sqlite3/"
+
       - name: Build
         run: zig build
 
