@@ -1,0 +1,34 @@
+.{
+    .name = .agent_pabrik,
+    .version = "0.1.0",
+    .fingerprint = 0xe8504e311634b3c5,
+    .minimum_zig_version = "0.16.0",
+    .dependencies = .{
+        // Web framework: pure-Zig HTTP server (REST + SSE) plus a libcurl client.
+        // Pinned to a commit ON main; `.hash` is over the tree, not the commit.
+        // To move it: `zig fetch "git+https://github.com/ginwa123/kabelweb.git#<sha>"`.
+        .kabelweb = .{
+            .url = "git+https://github.com/ginwa123/kabelweb.git#1726a5786b49f0c9469d99219232eb52f4766339",
+            .hash = "kabelweb-0.0.0-vhZamxGFkAAySnN2nnm_TkYfeUVob6NW2eiSoGZxjYod",
+        },
+        // Self-contained sqlite3 + openssl + libpq package. Built with
+        // `-Ddb_used=sqlite`, so only the vendored sqlite3 compiles in.
+        .databases = .{
+            .url = "git+https://github.com/ginwa123/ruangsql.git#df71b441ddc966b3392ed89558bd513a485ee044",
+            .hash = "databases-0.0.0-vy-BCNyYBgAr0Z08ttKRFycgK5rKe7Ex_Fb6ZgtnYL8e",
+        },
+        // The lint gate: `zig build zginlint:check` must report 0 findings.
+        .zginlint = .{
+            .url = "git+https://github.com/ginwa123/zglint.git#48ba9bcb226bf912a45fb80e1f6259bab17d9858",
+            .hash = "zginlint-0.0.0-0kYHpg4dAQARigMlrQ54kyJUpbIlGU0fYVNhFMDuUvah",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "AGENTS.md",
+        "README.md",
+        "LICENSE",
+    },
+}
