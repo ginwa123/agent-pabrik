@@ -9,9 +9,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
-    // `-Dsqlite-vendor=true` compiles ruangsql's vendored amalgamation instead of
-    // linking a system libsqlite3 — the path Windows always takes, and the one CI
-    // exercises so the amalgamation is proven to compile here too.
+    // `-Dsqlite-vendor=true` compiles the vendored amalgamation — the path Windows always takes.
     const sqlite_vendor = b.option(bool, "sqlite-vendor", "Compile the vendored sqlite3 amalgamation instead of linking system sqlite3") orelse false;
 
     const databases_dep = b.dependency("databases", .{
