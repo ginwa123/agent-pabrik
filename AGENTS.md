@@ -98,3 +98,7 @@ this repo is one sharp tool.
   take the system libsqlite3 path and never notice; **Windows (and a clean macOS runner) must have the
   amalgamation in `zig-pkg/databases-*/vendor/sqlite3/` before `zig build`** — that is exactly what CI does, and
   `zig build -Dsqlite-vendor=true` reproduces the vendored path locally in one command.
+- Windows also needs `curl` **and** `openssl` in vcpkg (`C:/vcpkg/installed/x64-windows`): kabelweb's server
+  half references `SSL_*` from its HTTP/2 TLS module, and its probe only takes the system path when both headers
+  are present — otherwise the link dies on 12 undefined `SSL_*` symbols. `.github/workflows/ci.yml` installs both
+  before building.
