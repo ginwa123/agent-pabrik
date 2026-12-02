@@ -7,6 +7,8 @@ const message = @import("../agent/message.zig");
 const store_mod = @import("../session/store.zig");
 const service_mod = @import("../session/service.zig");
 const mcp = @import("../mcp/server.zig");
+const config_mod = @import("../config.zig");
+const tool_mod = @import("../tools/command.zig");
 
 const Context = kserver.HttpContext;
 const Request = kserver.HttpRequest;
@@ -155,6 +157,57 @@ pub fn eventStream(ctx: Context, req: Request, res: Response) !Response {
     const ready = try json.stringify(res.allocator, .{ .type = "stream.ready", .session_id = session.id });
     app.broker.send(session.id, "stream.ready", ready);
     return error.WouldBlock;
+}
+
+/// What the window may change at runtime: provider, model, endpoint, key, and the two ceilings.
+pub const SettingsBody = struct {
+    provider: ?[]const u8 = null,
+    model: ?[]const u8 = null,
+    base_url: ?[]const u8 = null,
+    api_key: ?[]const u8 = null,
+    max_steps: ?usize = null,
+    shell_timeout_sec: ?u32 = null,
+};
+
+pub fn getConfig(_: Context, _: Request, res: Response) !Response {
+    const app = attached orelse return problem.respond(res.allocator, 503, "Service Unavailable", "the app is not running");
+    return problem.json(res.allocator, try app.settingsJson(res.allocator));
+}
+
+pub fn patchConfig(ctx: Context, req: Request, res: Response) !Response {
+    const app = attached orelse return problem.respond(res.allocator, 503, "Service Unavailable", "the app is not running");
+    if (req.body.len == 0) return problem.respond(res.allocator, 400, "Bad Request", "a settings change needs a JSON body");
+    const body = json.parse(SettingsBody, ctx.allocator, req.body) catch
+        return problem.respond(res.allocator, 400, "Bad Request", "the body is not valid JSON");
+
+    var settings: app_mod.App.Settings = .{};
+    if (body.provider) |name| {
+        settings.provider = config_mod.providerFromName(name) orelse
+            return problem.respond(res.allocator, 422, "Unprocessable Content", "the provider is \"scripted\" or \"openai\"");
+    }
+    if (body.model) |model| {
+        const trimmed = std.mem.trim(u8, model, " \t");
+        if (trimmed.len == 0) return problem.respond(res.allocator, 422, "Unprocessable Content", "the model must not be empty");
+        settings.model = trimmed;
+    }
+    if (body.base_url) |base_url| settings.base_url = std.mem.trim(u8, base_url, " \t");
+    if (body.api_key) |api_key| settings.api_key = std.mem.trim(u8, api_key, " \t");
+    if (body.max_steps) |max_steps| {
+        if (max_steps == 0 or max_steps > 64) return problem.respond(res.allocator, 422, "Unprocessable Content", "max_steps is 1 to 64");
+        settings.max_steps = max_steps;
+    }
+    if (body.shell_timeout_sec) |timeout| {
+        if (timeout == 0 or timeout > tool_mod.max_timeout_sec) return problem.respond(res.allocator, 422, "Unprocessable Content", "shell_timeout_sec is 1 to 600");
+        settings.shell_timeout_sec = timeout;
+    }
+
+    app.apply(settings) catch |err| return problem.respond(res.allocator, 422, "Unprocessable Content", switch (err) {
+        error.InvalidBaseUrl => "the endpoint must start with http:// or https://",
+        error.ModelTooLong => "the model name is too long",
+        error.BaseUrlTooLong => "the endpoint is too long",
+        error.ApiKeyTooLong => "the key is too long",
+    });
+    return problem.json(res.allocator, try app.settingsJson(res.allocator));
 }
 
 pub fn mcpPost(ctx: Context, req: Request, res: Response) !Response {

@@ -2,6 +2,7 @@ const std = @import("std");
 const kserver = @import("kabelweb").server;
 const database = @import("databases").database;
 const config_mod = @import("config.zig");
+const json = @import("json.zig");
 const log_mod = @import("log.zig");
 const ids_mod = @import("ids.zig");
 const clock_mod = @import("clock.zig");
@@ -33,6 +34,13 @@ pub const App = struct {
     demo: scripted.Demo = .{},
     remote: openai.OpenAi = undefined,
     logger: log_mod.Logger = undefined,
+    // The values a runtime settings change installs: the config points here, so nothing dangles.
+    model_buf: [128]u8 = undefined,
+    model_len: usize = 0,
+    base_url_buf: [256]u8 = undefined,
+    base_url_len: usize = 0,
+    api_key_buf: [256]u8 = undefined,
+    api_key_len: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, config: config_mod.Config) !*App {
         try std.Io.Dir.cwd().createDirPath(io, config.data_dir);
@@ -117,7 +125,74 @@ pub const App = struct {
             .cwd = session.cwd,
         });
     }
+
+    /// What the window may change at runtime. Everything else is a process setting and stays on the command line.
+    pub const Settings = struct {
+        provider: ?config_mod.ProviderKind = null,
+        model: ?[]const u8 = null,
+        base_url: ?[]const u8 = null,
+        api_key: ?[]const u8 = null,
+        max_steps: ?usize = null,
+        shell_timeout_sec: ?u32 = null,
+    };
+
+    pub const SettingsFailure = error{ ModelTooLong, BaseUrlTooLong, ApiKeyTooLong, InvalidBaseUrl };
+
+    /// Install a change now: the next run uses it, and so does every session created from here on.
+    pub fn apply(self: *App, settings: Settings) SettingsFailure!void {
+        if (settings.model) |name| {
+            if (name.len > self.model_buf.len) return error.ModelTooLong;
+            self.model_len = copySetting(self.model_buf[0..], name);
+            self.config.model = self.model_buf[0..self.model_len];
+        }
+        if (settings.base_url) |base_url| {
+            if (!std.mem.startsWith(u8, base_url, "http://") and !std.mem.startsWith(u8, base_url, "https://")) return error.InvalidBaseUrl;
+            if (base_url.len > self.base_url_buf.len) return error.BaseUrlTooLong;
+            self.base_url_len = copySetting(self.base_url_buf[0..], base_url);
+            self.config.base_url = self.base_url_buf[0..self.base_url_len];
+        }
+        if (settings.api_key) |api_key| {
+            if (api_key.len > self.api_key_buf.len) return error.ApiKeyTooLong;
+            self.api_key_len = copySetting(self.api_key_buf[0..], api_key);
+            self.config.api_key = self.api_key_buf[0..self.api_key_len];
+        }
+        if (settings.provider) |kind| self.config.provider = kind;
+        if (settings.max_steps) |max_steps| self.config.max_steps = max_steps;
+        if (settings.shell_timeout_sec) |timeout| self.config.shell_timeout_sec = timeout;
+
+        self.remote = .{ .base_url = self.config.base_url, .api_key = self.config.api_key, .model = self.config.model };
+        self.sessions.model = self.config.model;
+        self.sessions.provider = @tagName(self.config.provider);
+        self.runner = command.Runner.init(self.io, .{
+            .timeout_sec = self.config.shell_timeout_sec,
+            .max_output_bytes = self.config.shell_max_output_bytes,
+        });
+        self.tools = .{self.runner.asTool()};
+        self.registry = .{ .tools = &self.tools };
+    }
+
+    /// The settings as the window reads them: the API key is never sent back, only whether one is set.
+    pub fn settingsJson(self: *App, allocator: std.mem.Allocator) ![]u8 {
+        return json.stringify(allocator, .{
+            .provider = @tagName(self.config.provider),
+            .model = self.config.model,
+            .base_url = self.config.base_url,
+            .max_steps = self.config.max_steps,
+            .shell_timeout_sec = self.config.shell_timeout_sec,
+            .api_key_set = self.config.api_key.len > 0,
+            .data_dir = self.config.data_dir,
+            .mcp = .{
+                .http = try std.fmt.allocPrint(allocator, "http://{s}:{d}/mcp", .{ self.config.host, self.config.port }),
+                .stdio = "agent-pabrik mcp",
+            },
+        });
+    }
 };
+
+fn copySetting(buffer: []u8, text: []const u8) usize {
+    @memcpy(buffer[0..text.len], text);
+    return text.len;
+}
 
 const RunContext = struct {
     app: *App,
@@ -156,4 +231,62 @@ test "an app opens its database, offers exactly one tool and keeps the sessions 
     try std.testing.expectEqualStrings("command", app.registry.tools[0].definition.name);
     const session = try app.sessions.create("kept", "");
     try std.testing.expect((try app.sessions.load(session.id)) != null);
+}
+
+test "a settings change is what the next run and the next session use" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const dir = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{temporary.sub_path});
+
+    const app = try App.init(allocator, std.testing.io, .{ .data_dir = dir });
+    defer app.deinit();
+
+    try app.apply(.{ .model = "gpt-5", .provider = .openai, .max_steps = 3 });
+
+    try std.testing.expectEqualStrings("gpt-5", app.config.model);
+    try std.testing.expectEqual(config_mod.ProviderKind.openai, app.config.provider);
+    try std.testing.expectEqual(@as(usize, 3), app.config.max_steps);
+    // The provider the loop asks, the sessions it creates and the tool registry all followed.
+    try std.testing.expectEqualStrings("gpt-5", app.remote.model);
+    try std.testing.expectEqualStrings("gpt-5", app.sessions.model);
+    try std.testing.expectEqualStrings("openai", app.sessions.provider);
+    const session = try app.sessions.create("after", "");
+    try std.testing.expectEqualStrings("gpt-5", session.model);
+}
+
+test "an endpoint that is not a URL is refused instead of installed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const dir = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{temporary.sub_path});
+
+    const app = try App.init(allocator, std.testing.io, .{ .data_dir = dir });
+    defer app.deinit();
+
+    try std.testing.expectError(error.InvalidBaseUrl, app.apply(.{ .base_url = "api.openai.com" }));
+    try std.testing.expectEqualStrings("https://api.openai.com/v1", app.config.base_url);
+}
+
+test "the settings the window reads never carry the key itself" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const dir = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{temporary.sub_path});
+
+    const app = try App.init(allocator, std.testing.io, .{ .data_dir = dir });
+    defer app.deinit();
+    try app.apply(.{ .api_key = "sk-secret" });
+
+    const body = try app.settingsJson(allocator);
+
+    try std.testing.expect(std.mem.indexOf(u8, body, "sk-secret") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"api_key_set\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "/mcp") != null);
 }

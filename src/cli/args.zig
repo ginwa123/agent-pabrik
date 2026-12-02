@@ -12,7 +12,7 @@ pub const Parsed = struct {
     overrides: config_mod.Overrides = .{},
 };
 
-pub const Failure = error{UnknownVerb, MissingValue, UnknownFlag};
+pub const Failure = error{ UnknownVerb, MissingValue, UnknownFlag };
 
 /// argv parsing, with no I/O and no state: what the CLI does with the result is the runner's business.
 pub fn parse(argv: []const []const u8) Failure!Parsed {
