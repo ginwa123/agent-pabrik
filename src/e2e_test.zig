@@ -228,6 +228,27 @@ test "typing a prompt and pressing Enter runs the agent, and the transcript arri
     try std.testing.expectEqualStrings("", booted.app.vm.draftText());
 }
 
+test "the window is a sidebar beside the conversation, with the composer underneath" {
+    var stub = Stub{};
+    var booted = try boot(&stub);
+    defer booted.driver.deinit();
+    defer booted.app.deinit();
+    try settle(booted.app, &booted.driver);
+
+    const sidebar = booted.driver.box("app.sidebar").?;
+    const main = booted.driver.box("app.main").?;
+    const transcript = booted.driver.box("app.transcript").?;
+    const composer = booted.driver.box("app.composer").?;
+
+    // The sidebar takes its 268 points and the conversation takes the rest, left to right.
+    try std.testing.expectApproxEqAbs(@as(f32, 268), sidebar.width, 1);
+    try std.testing.expect(main.x >= sidebar.x + sidebar.width);
+    try std.testing.expect(main.width > sidebar.width);
+    // The composer sits under the transcript, and the transcript is the pane that grows.
+    try std.testing.expect(composer.y >= transcript.y + transcript.height);
+    try std.testing.expect(transcript.height > 200);
+}
+
 test "a backend that is not there says so, and the field is not stuck" {
     var stub = Stub{};
     var booted = try boot(&stub);
