@@ -100,6 +100,10 @@ pub const ViewModel = struct {
     wanted_id: [max_id:0]u8 = [_:0]u8{0} ** max_id,
     wanted_len: usize = 0,
 
+    /// A chat to open as soon as the call in flight lands, so a click never waits on a poll.
+    open_pending: [max_id:0]u8 = [_:0]u8{0} ** max_id,
+    open_pending_len: usize = 0,
+
     /// Where a folder the picker returned is kept until the create request is built.
     picked_cwd: [max_cwd:0]u8 = [_:0]u8{0} ** max_cwd,
     picked_len: usize = 0,
@@ -270,6 +274,9 @@ pub const ViewModel = struct {
         if (index >= self.chats.len or index == self.selected) return;
         self.selected = index;
         self.remember(self.chats[index].id);
+        self.running = false;
+        self.poll_at_ms = 0;
+        self.resetLines();
         self.openSession(self.chats[index].id);
     }
 
@@ -305,10 +312,26 @@ pub const ViewModel = struct {
         self.pump.set(true);
     }
 
+    /// A chat the user asked for while another call was in flight: opened as soon as the call lands.
     fn openSession(self: *ViewModel, id: []const u8) void {
+        if (self.work != null) {
+            self.open_pending_len = @min(id.len, max_id);
+            @memcpy(self.open_pending[0..self.open_pending_len], id[0..self.open_pending_len]);
+            self.open_pending[self.open_pending_len] = 0;
+            glinlandui.frame.requestFrame();
+            return;
+        }
+        self.startShow(id);
+    }
+
+    fn pendingOpen(self: *const ViewModel) []const u8 {
+        return self.open_pending[0..self.open_pending_len];
+    }
+
+    fn startShow(self: *ViewModel, id: []const u8) void {
         const pending = self.beginJob(.show) orelse return;
         const path = std.fmt.allocPrint(pending.arena(), "/api/sessions/{s}", .{id}) catch {
-            _ = self.abandon(pending);
+            self.abandon(pending);
             return;
         };
         pending.request = .{ .path = path };
@@ -323,6 +346,14 @@ pub const ViewModel = struct {
     pub fn tick(self: *ViewModel) void {
         if (!self.started) return;
         self.collect();
+        if (self.work == null and self.pendingOpen().len > 0) {
+            const wanted = self.pendingOpen();
+            var buffer: [max_id:0]u8 = [_:0]u8{0} ** max_id;
+            @memcpy(buffer[0..wanted.len], wanted);
+            buffer[wanted.len] = 0;
+            self.open_pending_len = 0;
+            self.startShow(buffer[0..wanted.len]);
+        }
         if (self.running and self.nowMs() >= self.poll_at_ms and self.work == null) self.pollTranscript();
         const waiting = self.busy();
         self.pump.set(waiting);
@@ -433,6 +464,11 @@ pub const ViewModel = struct {
             self.say("the transcript is not JSON this app understands", .{});
             return;
         };
+        // A response for a chat the user has already clicked away from must not steal the pane.
+        if (!std.mem.eql(u8, read.session.id, self.wantedId())) {
+            fresh.deinit();
+            return;
+        }
 
         const count = @min(read.messages.len, max_lines);
         const first = read.messages.len - count;
