@@ -99,8 +99,7 @@ pub const App = struct {
         };
     }
 
-    /// The model this one session asks: its own, on the endpoint the config names. Built per run because
-    /// two chats may be on two models at the same time, and neither may overwrite the other's.
+    /// The model this one session asks, built per run so two chats on two models cannot overwrite each other.
     pub fn modelFor(self: *App, scratch: std.mem.Allocator, session: *service_mod.Session) !provider.Provider {
         return switch (self.config.provider) {
             .scripted => self.demo.asProvider(),

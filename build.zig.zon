@@ -19,8 +19,8 @@
         },
         // The lint gate: `zig build zginlint:check` must report 0 findings.
         .zginlint = .{
-            .url = "git+https://github.com/ginwa123/zglint.git#48ba9bcb226bf912a45fb80e1f6259bab17d9858",
-            .hash = "zginlint-0.0.0-0kYHpg4dAQARigMlrQ54kyJUpbIlGU0fYVNhFMDuUvah",
+            .url = "git+https://github.com/ginwa123/zglint.git#a3ae4c409c534b1120d80210014c4e3c2050cc81",
+            .hash = "zginlint-0.0.0-0kYHplghAQBfGa94jkJ7FO3PDlshgZSmOsi94G8BanHi",
         },
     },
     .paths = .{
