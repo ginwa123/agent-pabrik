@@ -95,9 +95,9 @@ stream**, then clicks `app.newchat`, types into the field, presses Enter, and as
 window produced** — `hasText("done: pwd")`, the tool card's output, and the fact that the turn ended. The
 script only starts once the prompt is posted, which is what a backend does and what a poll timer would hide.
 
-> Note: the pinned `zglint` build used here reports `0 finding(s) in 0 file(s)` — it walks no files at all,
-> on this repo and on its sibling repos alike. The house rules are therefore also checked mechanically in
-> review (one-line comment blocks, no `catch unreachable`, no bare `std.debug.print`, ≤2000 lines per file).
+> Note: `zginlint` prints `N finding(s) in M file(s)`, where M is the files it actually **read** — so
+> `0 finding(s) in 13 file(s)` is a clean tree, and the gate really does walk `src`. (It used to count only
+> the files that had a finding, so a clean run printed `0 in 0`, which read like it had linted nothing.)
 
 ## Layout
 

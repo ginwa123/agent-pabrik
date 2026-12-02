@@ -29,9 +29,10 @@ zig build zginlint:check   # the house style gate
 zig fmt --check build.zig src
 ```
 
-`zginlint` in the pinned revision is inconsistent about walking the tree: a run that hits its cache reports
-`0 finding(s) in 0 file(s)`, and the next one enforces the comment rule over `src`. The Linux and Windows
-runners always walk, so a two-line comment block that passes here fails there — check the style rules by hand.
+`zginlint` now reports the files it read, not the files that had a finding: `0 finding(s) in 13 file(s)` is
+a clean tree, `0 in 0` would mean nothing was read. It does walk `src` (and `build.zig`), so the count is a
+check in itself — if it stops saying 13, something stopped being linted. Two-line comment blocks, `catch
+unreachable` and a bare `std.debug.print` are what it catches; module size is still a review rule.
 
 ## Layout
 
@@ -67,12 +68,13 @@ src/e2e_test.zig         the acceptance path against a stateful stub backend
   copies each event into fixed-size slots under a mutex, and `cancel()` sets the stop flag *and* wakes the
   reader — a reader parked in `next()` only comes back when the socket is cancelled.
 - **The frame never *closes* a stream, it *retires* it.** Closing the real reader joins kabelweb's curl
-  worker, and that worker only samples `cancelled` when the next byte arrives, so a chat that has gone quiet
-  holds the join for as long as it likes (measured: 475 ms, and it is bounded by curl's own timeout, not by
-  anything this app controls). `Live.retire()` sets the flag, calls `cancel()` and returns at once, and the
-  pump thread — which is already running — finishes the teardown and frees the stream. `Live` is refcounted:
-  the frame and the pump each hold one reference, so whichever lets go first cannot free it under the other.
-  The test `retiring a stream never waits for the socket its reader is closing` pins this down.
+  worker, so the frame would pay whatever that join costs. kabelweb `3c87284` now samples `cancelled` from
+  its progress callback, which bounds the join at about 0.7 s even when the peer sends nothing (before that
+  fix: 29.7 s in a probe, and the 1 h transfer timeout was the only ceiling). A frame should not pay 0.7 s
+  either, so `Live.retire()` sets the flag, calls `cancel()` and returns at once, and the pump thread —
+  already running — finishes the teardown and frees the stream. `Live` is refcounted: the frame and the
+  pump each hold one reference, so whichever lets go first cannot free it under the other. The test
+  `retiring a stream never waits for the socket its reader is closing` pins this down.
 - **A widget's text must outlive the frame**, so never hand it a slice of a loop copy: `for (slice) |item|`
   copies, the copy dies at the end of the iteration, and the frame paints garbage glyphs. Iterate by
   pointer (`|*item|`) when the label points into the item.

@@ -14,12 +14,12 @@
             .hash = "glinlandui-0.0.0-ngP3Rpe6PAB_GmNFkRn1aAJg8ByP6FqSNtFheaAkWrTe",
         },
         .kabelweb = .{
-            .url = "git+https://github.com/ginwa123/kabelweb.git#1726a5786b49f0c9469d99219232eb52f4766339",
-            .hash = "kabelweb-0.0.0-vhZamxGFkAAySnN2nnm_TkYfeUVob6NW2eiSoGZxjYod",
+            .url = "git+https://github.com/ginwa123/kabelweb.git#3c872845e70f5ff5acc4ea827ee659ffd7dc0c41",
+            .hash = "kabelweb-0.0.0-vhZam9FikAD6_aEY58IzzOKPvDFvnXk7Yct20unmWgF8",
         },
         .zginlint = .{
-            .url = "git+https://github.com/ginwa123/zglint.git#48ba9bcb226bf912a45fb80e1f6259bab17d9858",
-            .hash = "zginlint-0.0.0-0kYHpg4dAQARigMlrQ54kyJUpbIlGU0fYVNhFMDuUvah",
+            .url = "git+https://github.com/ginwa123/zglint.git#a3ae4c409c534b1120d80210014c4e3c2050cc81",
+            .hash = "zginlint-0.0.0-0kYHplghAQBfGa94jkJ7FO3PDlshgZSmOsi94G8BanHi",
         },
     },
     .paths = .{
