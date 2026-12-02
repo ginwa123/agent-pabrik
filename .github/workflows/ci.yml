@@ -57,7 +57,7 @@ jobs:
             build-essential pkg-config fonts-dejavu-core \
             libcairo2-dev libegl-dev libfontconfig1-dev libfreetype6-dev libfribidi-dev \
             libglib2.0-dev libgles-dev libharfbuzz-dev libpango1.0-dev libpixman-1-dev \
-            libpng-dev libwayland-dev libcurl4-openssl-dev libssl-dev
+            libpng-dev libwayland-dev libvulkan-dev libcurl4-openssl-dev libssl-dev
           scanner="$(command -v wayland-scanner)"
           test -n "$scanner"
           sudo ln -sf "$scanner" /usr/sbin/wayland-scanner
@@ -106,12 +106,20 @@ jobs:
         with:
           version: "0.16.0"
 
-      - name: Install the backend's dependencies
+      - name: Install the window's and the backend's dependencies
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config libcurl4-openssl-dev libssl-dev libsqlite3-dev sqlite3
+            build-essential pkg-config fonts-dejavu-core \
+            libcairo2-dev libegl-dev libfontconfig1-dev libfreetype6-dev libfribidi-dev \
+            libglib2.0-dev libgles-dev libharfbuzz-dev libpango1.0-dev libpixman-1-dev \
+            libpng-dev libwayland-dev libvulkan-dev libcurl4-openssl-dev libssl-dev \
+            libsqlite3-dev sqlite3
+          scanner="$(command -v wayland-scanner)"
+          test -n "$scanner"
+          sudo ln -sf "$scanner" /usr/sbin/wayland-scanner
+          echo "C_INCLUDE_PATH=/usr/lib/$(gcc -print-multiarch)/glib-2.0/include" >> "$GITHUB_ENV"
 
       - name: Build agent-pabrik
         run: |
