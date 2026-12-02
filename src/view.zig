@@ -59,7 +59,6 @@ fn sidebarChildren(scope: *Scope) void {
     const t = scope.vm.theme;
     label(.{ .label = .{ .text = "agent-pabrik", .size = t.type_scale.title, .color = t.colors.text } });
     label(.{ .label = .{ .text = "a minimalist coding agent", .size = t.type_scale.caption, .color = t.colors.text_dim } });
-    spacer(.{ .text = "app.sidebar.space" });
     button(.{
         .id = .{ .text = "app.newchat" },
         .label = .{ .text = "New chat", .size = t.type_scale.label, .color = t.colors.on_primary },
@@ -216,6 +215,11 @@ fn transcript(scope: *Scope) void {
         .pad = .{ .px = 16 },
         .gap = .{ .px = 10 },
     }, scope, transcriptChildren);
+    // A new turn lands below the fold, so the pane follows it — for two frames, because a frame lays out after it declares.
+    if (scope.vm.scroll_frames > 0) {
+        glinlandui.components.scroll.scrollBy("app.transcript", 0, 1_000_000);
+        scope.vm.scroll_frames -= 1;
+    }
 }
 
 fn transcriptChildren(scope: *Scope) void {

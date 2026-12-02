@@ -7,29 +7,16 @@ Windows).
 The backend stays a headless REST/SSE service; this app is just a window onto it. It is deliberately small:
 a **sidebar** of recent chats with a **New chat** button, and a **main pane** that is the conversation.
 
-```
-┌─ agent-pabrik ────────────┬────────────────────────────────────────────────┐
-│ New chat                  │  demo-project                                  │
-│                           │  /tmp/pabrik/project                           │
-│ ▸ demo-project  now · 4   │                                                │
-│                           │  you     pwd                                   │
-│                           │  agent   Running it.                           │
-│                           │  tool    $ pwd                                 │
-│                           │          /tmp/pabrik/project                    │
-│                           │          [exit 0]                              │
-│                           │  agent   The command finished.                 │
-│                           │                                                │
-│ looking for agent-pabrik… │  [ ask the agent to do something… ]   [ Send ] │
-└───────────────────────────┴────────────────────────────────────────────────┘
-```
+![the window: sidebar of chats, a transcript of you/agent/tool cards, the composer](docs/screenshot.png)
 
 ## What it does
 
 - **New chat** opens the system folder picker and asks the backend for a session bound to that folder
   (`POST /api/sessions {"title","cwd"}`). Every tool the agent runs afterwards starts in that folder.
-- **Recent chats** lists `GET /api/sessions` — title, age, message count — and opens the one you pick.
+- **Recent chats** lists `GET /api/sessions` — title, age, message count, newest activity first — and opens
+  the one you pick. The selected row is the one in the header.
 - **The conversation** is the backend's transcript: your turns, the agent's turns, and each tool call with
-  its output, drawn as cards.
+  its output, drawn as cards. The pane follows the newest card, so a fresh turn is never below the fold.
 - **Send** (or Enter) posts `POST /api/sessions/:id/messages` and then polls `GET /api/sessions/:id` every
   300 ms while the run is in flight, so the tool call, its output and the answer appear as they land.
 - A backend that is not running is reported in one sentence, and the window stays usable.

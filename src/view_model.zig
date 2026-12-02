@@ -109,6 +109,8 @@ pub const ViewModel = struct {
     picked_len: usize = 0,
 
     work: ?*job.Job = null,
+    /// Frames still to ask the transcript to show its newest line: the layout of one frame is only known after it.
+    scroll_frames: u8 = 0,
     running: bool = false,
     poll_at_ms: i64 = 0,
     started: bool = false,
@@ -439,6 +441,8 @@ pub const ViewModel = struct {
             };
         }
         self.chats = chats;
+        // "Recent" is when a chat was last touched, which is not the order the backend stores them in.
+        std.mem.sort(Chat, chats, {}, byActivity);
         self.selected = self.indexOfWanted();
         if (chats.len == 0) {
             self.status = .idle;
@@ -480,7 +484,9 @@ pub const ViewModel = struct {
         self.resetLines();
         self.lines_arena.deinit();
         self.lines_arena = fresh;
+        const grew = lines.items.len != self.lines.len;
         self.lines = lines.toOwnedSlice(arena) catch &.{};
+        if (grew) self.scroll_frames = 2;
         self.showing_title = read.session.title;
         self.showing_cwd = read.session.cwd;
         if (read.session.id.len > 0) self.remember(read.session.id);
@@ -572,6 +578,11 @@ pub const ViewModel = struct {
         self.showing_cwd = "";
     }
 };
+
+/// The comparator `std.mem.sort` wants: newest activity first.
+fn byActivity(_: void, a: Chat, b: Chat) bool {
+    return a.updated_at > b.updated_at;
+}
 
 /// A run ends when the model answers without asking for another tool.
 fn endedTurn(messages: []const wire.Message) bool {
