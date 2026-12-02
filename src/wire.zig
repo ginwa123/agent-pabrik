@@ -69,11 +69,16 @@ pub fn toolOutput(arena: std.mem.Allocator, body: []const u8) []const u8 {
     return if (report.output.len > 0) report.output else body;
 }
 
-/// The folder name a new chat is titled after: the last component of its working directory.
+/// The folder name a new chat is titled after: the last component of its working directory, on any OS.
 pub fn folderName(cwd: []const u8) []const u8 {
     const trimmed = std.mem.trimEnd(u8, cwd, "/\\");
     if (trimmed.len == 0) return cwd;
-    return std.fs.path.basename(trimmed);
+    var index = trimmed.len;
+    while (index > 0) : (index -= 1) {
+        const byte = trimmed[index - 1];
+        if (byte == '/' or byte == '\\') return trimmed[index..];
+    }
+    return trimmed;
 }
 
 test "a listing is read into sessions with their working directories" {
@@ -117,6 +122,6 @@ test "a tool report is shown as the command's output, not as its JSON" {
 
 test "a chat is titled after the folder it will work in" {
     try std.testing.expectEqualStrings("project", folderName("/Users/ginwa/project/"));
-    try std.testing.expectEqualStrings("C:\\work", folderName("C:\\work"));
+    try std.testing.expectEqualStrings("work", folderName("C:\\work"));
     try std.testing.expectEqualStrings("/", folderName("/"));
 }
