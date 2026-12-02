@@ -435,8 +435,7 @@ fn modelChips(scope: *Scope) void {
 fn modelChipButtons(scope: *Scope) void {
     const vm = scope.vm;
     const t = vm.theme;
-    // By pointer: the label's bytes must still be alive when the frame renders, and a copy on this
-    // stack dies first — which draws the chip as garbage.
+    // By pointer: the label's bytes must outlive the frame, and a loop copy on this stack dies first.
     for (vm.settings.modelsView(), 0..) |*model, index| {
         vm.model_ctxs[index] = .{ .vm = vm, .index = index };
         const active = std.mem.eql(u8, model.text(), vm.showingModel());

@@ -1,5 +1,4 @@
-// End-to-end: the REAL App, driven headlessly, asserted on the frame it produced.
-// The backend is a stub: REST answers from memory, and the event stream is a script, not a socket.
+// End-to-end: the REAL App driven headlessly against a stub backend (REST from memory, the stream a script).
 const std = @import("std");
 const glinlandui = @import("glinlandui");
 const ui = @import("agent_pabrik_ui");
@@ -166,8 +165,7 @@ const Stub = struct {
         return .{ .status = 200, .body = body };
     }
 
-    /// The stream an open chat is watching. It stays quiet until a prompt is posted, then plays the run —
-    /// exactly what the backend does, and the reason the window does not need a poll timer.
+    /// The stream an open chat watches: quiet until a prompt is posted, then it plays the whole run.
     fn nextEvent(self: *Stub) ?sse.Event {
         if (self.finished or self.stopped) return null;
         while (self.posts == 0) {

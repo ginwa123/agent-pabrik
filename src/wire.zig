@@ -119,8 +119,7 @@ pub fn tools(arena: std.mem.Allocator, body: []const u8) !Tools {
     return parse(Tools, arena, body);
 }
 
-/// The document the JSON box shows and accepts: what a run uses, and the models a chat may pick,
-/// without the key — a document that can be copied out, edited and pasted back.
+/// The document the JSON box shows and accepts: what a run uses and the models it may pick, no key.
 pub fn settingsText(buffer: []u8, values: Settings, models: []const []const u8) []const u8 {
     var list: [512]u8 = undefined;
     var length: usize = 0;
