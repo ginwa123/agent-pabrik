@@ -1,4 +1,5 @@
 // The view: pure declaration from the model's state. A widget raises an intent; the next frame draws the answer.
+const std = @import("std");
 const glinlandui = @import("glinlandui");
 const box = glinlandui.components.box.box;
 const spacer = glinlandui.components.box.spacer;
@@ -69,6 +70,16 @@ fn sidebarChildren(scope: *Scope) void {
         .pad = props.Pad.axes(8, 12),
         .disabled = scope.vm.busy(),
         .on_click = .{ .f = onNewChat, .ctx = scope.vm },
+    });
+    button(.{
+        .id = .{ .text = "app.settings" },
+        .label = .{ .text = "Settings", .size = t.type_scale.label, .color = t.colors.text },
+        .bg = t.colors.surface_variant,
+        .hover_bg = t.colors.hover,
+        .w = .grow,
+        .radius = props.Radius.all(6),
+        .pad = props.Pad.axes(6, 12),
+        .on_click = .{ .f = onSettings, .ctx = scope.vm },
     });
     chats(scope);
     label(.{ .label = .{ .text = scope.vm.noticeText(), .size = t.type_scale.caption, .color = status_color(t, scope.vm.status) }, .wrap = true });
@@ -168,9 +179,210 @@ fn conversation(scope: *Scope) void {
 }
 
 fn conversationChildren(scope: *Scope) void {
+    if (scope.vm.settings.open) {
+        settingsPane(scope);
+        return;
+    }
     header(scope);
     transcript(scope);
     composer(scope);
+}
+
+// ---- settings ----------------------------------------------------------------------------------
+
+fn settingsPane(scope: *Scope) void {
+    const t = scope.vm.theme;
+    box(.{
+        .id = .{ .text = "app.settings.pane" },
+        .direction = .column,
+        .w = .grow,
+        .h = .grow,
+        .bg = t.colors.background,
+        .pad = props.Pad.all(16),
+        .gap = .{ .px = 10 },
+    }, scope, settingsChildren);
+}
+
+fn settingsChildren(scope: *Scope) void {
+    const t = scope.vm.theme;
+    box(.{
+        .id = .{ .text = "app.settings.head" },
+        .direction = .row,
+        .w = .grow,
+        .child_align = .{ .y = .center },
+        .gap = .{ .px = 8 },
+    }, scope, settingsHead);
+
+    scroll(.{
+        .id = .{ .text = "app.settings.form" },
+        .direction = .vertical,
+        .w = .grow,
+        .h = .grow,
+        .bg = t.colors.background,
+        .thumb_bg = t.colors.surface_variant,
+        .thumb_hover_bg = t.colors.primary,
+        .gap = .{ .px = 6 },
+    }, scope, settingsForm);
+}
+
+fn settingsHead(scope: *Scope) void {
+    const t = scope.vm.theme;
+    label(.{ .label = .{ .text = "Settings", .size = t.type_scale.title, .color = t.colors.text } });
+    spacer(.{ .text = "app.settings.head.space" });
+    button(.{
+        .id = .{ .text = "app.settings.close" },
+        .label = .{ .text = "Close", .size = t.type_scale.label, .color = t.colors.text },
+        .bg = t.colors.surface,
+        .hover_bg = t.colors.hover,
+        .radius = props.Radius.all(6),
+        .pad = props.Pad.axes(6, 14),
+        .on_click = .{ .f = onCloseSettings, .ctx = scope.vm },
+    });
+    button(.{
+        .id = .{ .text = "app.settings.save" },
+        .label = .{ .text = "Save", .size = t.type_scale.label, .color = t.colors.on_primary },
+        .bg = t.colors.primary,
+        .hover_bg = t.colors.primary_hover,
+        .radius = props.Radius.all(6),
+        .pad = props.Pad.axes(6, 14),
+        .disabled = scope.vm.busy(),
+        .on_click = .{ .f = onSaveSettings, .ctx = scope.vm },
+    });
+}
+
+fn settingsForm(scope: *Scope) void {
+    const vm = scope.vm;
+    const t = vm.theme;
+    label(.{ .label = .{ .text = "Provider", .size = t.type_scale.caption, .color = t.colors.text_dim } });
+    box(.{
+        .id = .{ .text = "app.settings.provider" },
+        .direction = .row,
+        .w = .grow,
+        .gap = .{ .px = 8 },
+    }, scope, providerButtons);
+
+    inline for (view_model.settings_fields, 0..) |entry, index| {
+        label(.{ .label = .{ .text = entry.label, .size = t.type_scale.caption, .color = t.colors.text_dim } });
+        const field = &vm.settings_boxes[index];
+        field.value = settingsValue(vm, index);
+        textField(field);
+    }
+
+    label(.{
+        .label = .{ .text = vm.settings.noticeText(), .size = t.type_scale.caption, .color = if (vm.busy()) t.colors.text else t.colors.text_dim },
+        .wrap = true,
+    });
+
+    label(.{ .label = .{ .text = "Settings JSON — paste a document, or copy this one", .size = t.type_scale.caption, .color = t.colors.text_dim } });
+    const json = &vm.settings_json;
+    json.value = vm.settings.jsonText();
+    textField(json);
+    box(.{
+        .id = .{ .text = "app.settings.json.row" },
+        .direction = .row,
+        .w = .grow,
+        .gap = .{ .px = 8 },
+    }, scope, jsonButtons);
+
+    label(.{ .label = .{ .text = "MCP", .size = t.type_scale.caption, .color = t.colors.text_dim } });
+    label(.{ .label = .{ .text = vm.settings.mcpHttpText(), .size = t.type_scale.body, .color = t.colors.text } });
+    label(.{ .label = .{ .text = vm.settings.mcpStdioText(), .size = t.type_scale.body, .color = t.colors.text } });
+
+    label(.{ .label = .{ .text = "Tools", .size = t.type_scale.caption, .color = t.colors.text_dim } });
+    for (vm.settings.tools[0..vm.settings.tool_count]) |tool| {
+        label(.{
+            .label = .{ .text = frame.formatText("{s} — {s}", .{ tool.name[0..tool.name_len], tool.description[0..tool.description_len] }), .size = t.type_scale.body, .color = t.colors.text },
+            .wrap = true,
+        });
+    }
+}
+
+fn jsonButtons(scope: *Scope) void {
+    const t = scope.vm.theme;
+    button(.{
+        .id = .{ .text = "app.settings.apply_json" },
+        .label = .{ .text = "Apply JSON", .size = t.type_scale.label, .color = t.colors.on_primary },
+        .bg = t.colors.primary,
+        .hover_bg = t.colors.primary_hover,
+        .radius = props.Radius.all(6),
+        .pad = props.Pad.axes(5, 12),
+        .disabled = scope.vm.busy(),
+        .on_click = .{ .f = onApplyJson, .ctx = scope.vm },
+    });
+    button(.{
+        .id = .{ .text = "app.settings.copy_json" },
+        .label = .{ .text = "Copy", .size = t.type_scale.label, .color = t.colors.text },
+        .bg = t.colors.surface,
+        .hover_bg = t.colors.hover,
+        .radius = props.Radius.all(6),
+        .pad = props.Pad.axes(5, 12),
+        .on_click = .{ .f = onCopyJson, .ctx = scope.vm },
+    });
+}
+
+fn onApplyJson(raw: ?*anyopaque) void {
+    const vm: *ViewModel = @ptrCast(@alignCast(raw.?));
+    vm.applyJson();
+}
+
+fn onCopyJson(raw: ?*anyopaque) void {
+    const vm: *ViewModel = @ptrCast(@alignCast(raw.?));
+    vm.copyJson();
+}
+
+fn providerButtons(scope: *Scope) void {
+    providerButton(scope, .scripted, onScripted);
+    providerButton(scope, .openai, onOpenai);
+}
+
+/// One provider toggle: the active one is the accent, the other is a surface.
+fn providerButton(scope: *Scope, kind: view_model.Provider, click: *const fn (?*anyopaque) void) void {
+    const t = scope.vm.theme;
+    const active = scope.vm.settings.provider == kind;
+    button(.{
+        .id = .{ .text = @tagName(kind) },
+        .label = .{ .text = @tagName(kind), .size = t.type_scale.label, .color = if (active) t.colors.on_primary else t.colors.text },
+        .bg = if (active) t.colors.primary else t.colors.surface,
+        .hover_bg = if (active) t.colors.primary_hover else t.colors.hover,
+        .radius = props.Radius.all(6),
+        .pad = props.Pad.axes(6, 14),
+        .on_click = .{ .f = click, .ctx = scope.vm },
+    });
+}
+
+fn onScripted(raw: ?*anyopaque) void {
+    const vm: *ViewModel = @ptrCast(@alignCast(raw.?));
+    vm.chooseProvider(.scripted);
+}
+
+fn onOpenai(raw: ?*anyopaque) void {
+    const vm: *ViewModel = @ptrCast(@alignCast(raw.?));
+    vm.chooseProvider(.openai);
+}
+
+/// The setting a field at `index` edits, as the text it should show.
+fn settingsValue(vm: *ViewModel, index: usize) []const u8 {
+    return switch (index) {
+        0 => vm.settings.modelText(),
+        1 => vm.settings.baseText(),
+        2 => vm.settings.keyText(),
+        else => vm.settings.stepsText(),
+    };
+}
+
+fn onSettings(raw: ?*anyopaque) void {
+    const vm: *ViewModel = @ptrCast(@alignCast(raw.?));
+    vm.openSettings();
+}
+
+fn onCloseSettings(raw: ?*anyopaque) void {
+    const vm: *ViewModel = @ptrCast(@alignCast(raw.?));
+    vm.closeSettings();
+}
+
+fn onSaveSettings(raw: ?*anyopaque) void {
+    const vm: *ViewModel = @ptrCast(@alignCast(raw.?));
+    vm.saveSettings();
 }
 
 fn header(scope: *Scope) void {
@@ -200,6 +412,56 @@ fn headerChildren(scope: *Scope) void {
         .color = t.colors.text_dim,
     } });
     if (vm.busy()) label(.{ .label = .{ .text = "working…", .size = t.type_scale.caption, .color = t.colors.primary } });
+    if (vm.settings.modelsView().len > 0) {
+        modelChips(scope);
+        return;
+    }
+    if (vm.showingModel().len > 0) {
+        label(.{ .label = .{ .text = frame.formatText("model {s}", .{vm.showingModel()}), .size = t.type_scale.caption, .color = t.colors.text_dim } });
+    }
+}
+
+/// One chip per model the backend offers: the active one is the accent, and the others switch this chat.
+fn modelChips(scope: *Scope) void {
+    box(.{
+        .id = .{ .text = "app.models" },
+        .direction = .row,
+        .w = .grow,
+        .gap = .{ .px = 6 },
+        .pad = props.Pad.axes(4, 0),
+    }, scope, modelChipButtons);
+}
+
+fn modelChipButtons(scope: *Scope) void {
+    const vm = scope.vm;
+    const t = vm.theme;
+    // By pointer: the label's bytes must still be alive when the frame renders, and a copy on this
+    // stack dies first — which draws the chip as garbage.
+    for (vm.settings.modelsView(), 0..) |*model, index| {
+        vm.model_ctxs[index] = .{ .vm = vm, .index = index };
+        const active = std.mem.eql(u8, model.text(), vm.showingModel());
+        button(.{
+            .id = .{ .indexed = .{ .prefix = "app.model", .index = @intCast(index) } },
+            .label = .{
+                .text = model.text(),
+                .size = t.type_scale.caption,
+                .color = if (active) t.colors.on_primary else t.colors.text,
+            },
+            .bg = if (active) t.colors.primary else t.colors.surface,
+            .hover_bg = if (active) t.colors.primary_hover else t.colors.hover,
+            .radius = props.Radius.all(10),
+            .pad = props.Pad.axes(3, 10),
+            .disabled = vm.busy(),
+            .on_click = .{ .f = onModel, .ctx = &vm.model_ctxs[index] },
+        });
+    }
+}
+
+fn onModel(raw: ?*anyopaque) void {
+    const ctx: *ViewModel.ModelCtx = @ptrCast(@alignCast(raw.?));
+    const models = ctx.vm.settings.modelsView();
+    if (ctx.index >= models.len) return;
+    ctx.vm.chooseModel(models[ctx.index].text());
 }
 
 fn transcript(scope: *Scope) void {

@@ -64,6 +64,9 @@ src/e2e_test.zig         the acceptance path against a stateful stub backend
 - **An SSE connection outlives the frame, so it owns its own thread.** `sse.Live` reads on a thread,
   copies each event into fixed-size slots under a mutex, and `close()` sets the stop flag *and* calls
   `cancel()` — a reader parked in `next()` only comes back when the socket is cancelled.
+- **A widget's text must outlive the frame**, so never hand it a slice of a loop copy: `for (slice) |item|`
+  copies, the copy dies at the end of the iteration, and the frame paints garbage glyphs. Iterate by
+  pointer (`|*item|`) when the label points into the item.
 - **The stream and the backlog must render a turn identically.** `pushEventLine` (one live message) and
   `appendMessage` (the GET backlog) both emit the agent's text first, then one card per tool call; if they
   drift, the transcript rewrites itself the moment the chat is reopened.

@@ -25,6 +25,11 @@ const Stub = struct {
     created: usize = 0,
     posts: usize = 0,
     opens: usize = 0,
+    patches: usize = 0,
+    patch_body: [512]u8 = [_]u8{0} ** 512,
+    patch_len: usize = 0,
+    model: [32]u8 = [_]u8{0} ** 32,
+    model_len: usize = 0,
     io: std.Io = std.testing.io,
     armed: bool = false,
     finished: bool = false,
@@ -36,19 +41,74 @@ const Stub = struct {
 
     fn send(ctx: ?*anyopaque, arena: std.mem.Allocator, request: api.Request) api.Result {
         const self: *Stub = @ptrCast(@alignCast(ctx.?));
+        if (std.mem.eql(u8, request.path, "/api/config")) {
+            if (std.mem.eql(u8, request.method, "PATCH")) return self.patch(arena, request.body);
+            return self.config(arena);
+        }
+        if (std.mem.eql(u8, request.path, "/api/tools")) {
+            return .{ .status = 200, .body = "{\"tools\":[{\"name\":\"command\",\"description\":\"run one shell command\",\"parameters\":{}}]}" };
+        }
         if (std.mem.eql(u8, request.path, "/api/sessions")) {
             if (std.mem.eql(u8, request.method, "POST")) return self.create(arena, request.body);
             return self.list(arena);
         }
         if (std.mem.startsWith(u8, request.path, "/api/sessions/")) {
             if (std.mem.endsWith(u8, request.path, "/messages")) return self.post(arena, request.body);
+            if (std.mem.eql(u8, request.method, "PATCH")) return self.switchModel(arena, request.body);
             return self.show(arena);
         }
         return .{ .status = 404, .body = "{\"detail\":\"no such route\"}" };
     }
 
+    /// What the backend says about itself, before and after a change.
+    fn config(self: *Stub, arena: std.mem.Allocator) api.Result {
+        const model = if (self.model_len > 0) self.model[0..self.model_len] else "gpt-4o-mini";
+        const body = std.fmt.allocPrint(
+            arena,
+            "{{\"provider\":\"scripted\",\"model\":\"{s}\",\"base_url\":\"https://api.openai.com/v1\",\"max_steps\":8,\"shell_timeout_sec\":30,\"api_key_set\":false,\"models\":[\"gpt-4o-mini\",\"gpt-5\"],\"data_dir\":\"/tmp/data\",\"mcp\":{{\"http\":\"http://127.0.0.1:8791/mcp\",\"stdio\":\"agent-pabrik mcp\"}}}}",
+            .{model},
+        ) catch return .{ .status = 500 };
+        return .{ .status = 200, .body = body };
+    }
+
+    /// This chat only: the model changes, the transcript does not.
+    fn switchModel(self: *Stub, arena: std.mem.Allocator, body: []const u8) api.Result {
+        const Asked = struct { model: []const u8 = "" };
+        const asked = std.json.parseFromSliceLeaky(Asked, arena, body, .{ .allocate = .alloc_always }) catch
+            return .{ .status = 400 };
+        self.model_len = @min(asked.model.len, self.model.len);
+        @memcpy(self.model[0..self.model_len], asked.model[0..self.model_len]);
+        return .{ .status = 200, .body = self.sessionJson(arena) };
+    }
+
+    /// A settings change is recorded, and the same JSON comes back — which is what the pane redraws.
+    fn patch(self: *Stub, arena: std.mem.Allocator, body: []const u8) api.Result {
+        self.patches += 1;
+        self.patch_len = @min(body.len, self.patch_body.len);
+        @memcpy(self.patch_body[0..self.patch_len], body[0..self.patch_len]);
+        const Asked = struct { model: []const u8 = "" };
+        if (std.json.parseFromSliceLeaky(Asked, arena, body, .{ .allocate = .alloc_always })) |asked| {
+            self.model_len = @min(asked.model.len, self.model.len);
+            @memcpy(self.model[0..self.model_len], asked.model[0..self.model_len]);
+        } else |_| {}
+        return .{ .status = 200, .body = self.configJson(arena) };
+    }
+
+    fn configJson(self: *Stub, arena: std.mem.Allocator) []const u8 {
+        const model = if (self.model_len > 0) self.model[0..self.model_len] else "gpt-4o-mini";
+        return std.fmt.allocPrint(
+            arena,
+            "{{\"provider\":\"scripted\",\"model\":\"{s}\",\"base_url\":\"https://api.openai.com/v1\",\"max_steps\":8,\"shell_timeout_sec\":30,\"api_key_set\":true,\"models\":[\"gpt-4o-mini\",\"gpt-5\"],\"data_dir\":\"/tmp/data\",\"mcp\":{{\"http\":\"http://127.0.0.1:8791/mcp\",\"stdio\":\"agent-pabrik mcp\"}}}}",
+            .{model},
+        ) catch "";
+    }
+
     fn titleText(self: *const Stub) []const u8 {
         return self.title[0..self.title_len];
+    }
+
+    fn modelText(self: *const Stub) []const u8 {
+        return if (self.model_len > 0) self.model[0..self.model_len] else "gpt-4o-mini";
     }
 
     fn cwdText(self: *const Stub) []const u8 {
@@ -94,8 +154,8 @@ const Stub = struct {
     fn sessionJson(self: *Stub, arena: std.mem.Allocator) []const u8 {
         return std.fmt.allocPrint(
             arena,
-            "{{\"id\":\"{s}\",\"title\":\"{s}\",\"model\":\"gpt-4o-mini\",\"provider\":\"scripted\",\"cwd\":\"{s}\",\"created_at\":1,\"updated_at\":{d},\"message_count\":0}}",
-            .{ self.id, self.titleText(), self.cwdText(), wallNow() },
+            "{{\"id\":\"{s}\",\"title\":\"{s}\",\"model\":\"{s}\",\"provider\":\"scripted\",\"cwd\":\"{s}\",\"created_at\":1,\"updated_at\":{d},\"message_count\":0}}",
+            .{ self.id, self.titleText(), self.modelText(), self.cwdText(), wallNow() },
         ) catch "";
     }
 
@@ -312,11 +372,73 @@ test "the window is a sidebar beside the conversation, with the composer underne
     try std.testing.expect(transcript.height > 200);
 }
 
+test "settings shows what the backend uses, and saving sends the change" {
+    var stub = Stub{};
+    var booted = try boot(&stub);
+    defer booted.driver.deinit();
+    defer booted.app.deinit();
+    try settle(booted.app, &booted.driver);
+
+    try booted.driver.click("app.settings");
+    try settle(booted.app, &booted.driver);
+
+    // The pane reports the backend's own values, its MCP entry point and its tool registry.
+    try std.testing.expect(booted.app.vm.settings.open);
+    try std.testing.expect(booted.driver.hasText("gpt-4o-mini"));
+    try std.testing.expect(booted.driver.hasText("http://127.0.0.1:8791/mcp"));
+    try std.testing.expect(booted.driver.hasText("command — run one shell command"));
+
+    // The key field is write-only, so it starts empty and what is typed there is what is sent.
+    try booted.driver.click("settings.api_key");
+    try booted.driver.typeText("sk-test");
+    try booted.driver.click("app.settings.save");
+    try settle(booted.app, &booted.driver);
+
+    try std.testing.expectEqual(@as(usize, 1), stub.patches);
+    try std.testing.expect(std.mem.indexOf(u8, stub.patch_body[0..stub.patch_len], "sk-test") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stub.patch_body[0..stub.patch_len], "\"provider\":\"scripted\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, booted.app.vm.settings.noticeText(), "saved") != null);
+}
+
+test "the settings JSON can be applied, and a model chip switches only this chat" {
+    var stub = Stub{};
+    var booted = try boot(&stub);
+    defer booted.driver.deinit();
+    defer booted.app.deinit();
+    try settle(booted.app, &booted.driver);
+
+    try booted.driver.click("app.newchat");
+    try settle(booted.app, &booted.driver);
+    try booted.driver.click("app.settings");
+    try settle(booted.app, &booted.driver);
+
+    // The box holds the whole document, so it can be copied out and pasted back.
+    try std.testing.expect(booted.driver.hasText("{\"provider\":\"scripted\",\"model\":\"gpt-4o-mini\",\"base_url\":\"https://api.openai.com/v1\",\"max_steps\":8,\"shell_timeout_sec\":30,\"models\":[\"gpt-4o-mini\",\"gpt-5\"]}"));
+
+    try booted.driver.click("app.settings.apply_json");
+    try settle(booted.app, &booted.driver);
+    try std.testing.expectEqual(@as(usize, 1), stub.patches);
+    try std.testing.expectEqual(@as(usize, 2), booted.app.vm.settings.modelsView().len);
+
+    // Closing the pane brings the conversation back, with one chip per model.
+    try booted.driver.click("app.settings.close");
+    try settle(booted.app, &booted.driver);
+    // One chip per model, and the second one is what switches this chat.
+    try std.testing.expect(booted.driver.exists("app.models"));
+    try std.testing.expect(booted.driver.box("app.model.1") != null);
+
+    try booted.driver.click("app.model.1");
+    try settle(booted.app, &booted.driver);
+    try std.testing.expectEqualStrings("gpt-5", booted.app.vm.showingModel());
+}
+
 test "a backend that is not there says so, and the field is not stuck" {
     var stub = Stub{};
     var booted = try boot(&stub);
     defer booted.driver.deinit();
     defer booted.app.deinit();
+    // The first frames read the list and the settings; the swap below is what the test is about.
+    try settle(booted.app, &booted.driver);
 
     // A transport that refuses every call, as a backend that never started would.
     booted.app.vm.transport = .{ .send_fn = api.sendOffline };

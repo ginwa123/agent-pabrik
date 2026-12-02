@@ -20,7 +20,19 @@ a **sidebar** of recent chats with a **New chat** button, and a **main pane** th
 - **Send** (or Enter) posts `POST /api/sessions/:id/messages`, and the window watches
   `GET /api/sessions/:id/events` — the backend's **SSE** stream. Every turn, tool call and run end is pushed
   as it happens, on a thread of its own, so there is no poll timer and nothing to wait for.
+- **Settings** (sidebar) reads `GET /api/config` and changes it with `PATCH /api/config`: the provider
+  (`scripted` / `openai`), the model, the endpoint, the API key (write-only — it is never sent back to the
+  window), the step ceiling, and the **list of models a chat may pick**. The same pane shows both **MCP**
+  entry points (`POST …/mcp` and `agent-pabrik mcp`) and the tool registry from `GET /api/tools`.
+- **The settings are also one JSON document.** The pane edits the form or the document; the box can be
+  copied out and pasted back (`Apply JSON`), which is how a whole config — models included — is moved
+  between machines.
+- **Each chat has its own model.** The header shows one chip per model and the active one in the accent;
+  clicking another sends `PATCH /api/sessions/:id {"model": …}`, so this chat's next run asks it and no
+  other chat is touched.
 - A backend that is not running is reported in one sentence, and the window stays usable.
+
+![the settings pane: provider, model, endpoint, key, max steps, MCP and the tool list](docs/settings.png)
 
 ## Quick start
 

@@ -18,6 +18,8 @@ pub const max_tool_chars = 900;
 
 pub const field_id = "chat.input";
 
+pub const settingsInputs = enum { model, base_url, api_key, max_steps };
+
 pub const Role = enum { user, assistant, tool };
 
 /// One line of the conversation as the pane draws it.
@@ -36,6 +38,98 @@ pub const Chat = struct {
 };
 
 pub const Status = enum { connecting, idle, running, failed };
+
+pub const Provider = enum { scripted, openai };
+
+pub const settings_fields = [_]struct { id: []const u8, label: []const u8 }{
+    .{ .id = "settings.model", .label = "Model" },
+    .{ .id = "settings.base_url", .label = "Endpoint" },
+    .{ .id = "settings.api_key", .label = "API key" },
+    .{ .id = "settings.max_steps", .label = "Max steps" },
+};
+
+/// What the settings pane holds: the values the backend reported, plus the draft the fields edit.
+pub const Settings = struct {
+    open: bool = false,
+    provider: Provider = .scripted,
+    api_key_set: bool = false,
+    model: [128:0]u8 = [_:0]u8{0} ** 128,
+    model_len: usize = 0,
+    base_url: [256:0]u8 = [_:0]u8{0} ** 256,
+    base_url_len: usize = 0,
+    api_key: [256:0]u8 = [_:0]u8{0} ** 256,
+    api_key_len: usize = 0,
+    max_steps: [16:0]u8 = [_:0]u8{0} ** 16,
+    max_steps_len: usize = 0,
+    mcp_http: [160:0]u8 = [_:0]u8{0} ** 160,
+    mcp_http_len: usize = 0,
+    mcp_stdio: [64:0]u8 = [_:0]u8{0} ** 64,
+    mcp_stdio_len: usize = 0,
+    notice: [160:0]u8 = [_:0]u8{0} ** 160,
+    notice_len: usize = 0,
+    tools: [8]Tool = undefined,
+    tool_count: usize = 0,
+    /// The same settings as one JSON document: paste a whole config, or copy this one out.
+    json: [1536:0]u8 = [_:0]u8{0} ** 1536,
+    json_len: usize = 0,
+    /// The models a chat may pick from, as the backend lists them.
+    models: [8]Model = undefined,
+    model_count: usize = 0,
+    /// Set when the pane is opened while another call is in flight: read it the moment the loop is free.
+    refresh_pending: bool = false,
+
+    pub const Model = struct {
+        name: [64:0]u8 = [_:0]u8{0} ** 64,
+        name_len: usize = 0,
+
+        pub fn text(self: *const Model) []const u8 {
+            return self.name[0..self.name_len];
+        }
+    };
+
+    pub const Tool = struct {
+        name: [48:0]u8 = [_:0]u8{0} ** 48,
+        name_len: usize = 0,
+        description: [96:0]u8 = [_:0]u8{0} ** 96,
+        description_len: usize = 0,
+    };
+
+    pub fn modelText(self: *const Settings) []const u8 {
+        return self.model[0..self.model_len];
+    }
+
+    pub fn baseText(self: *const Settings) []const u8 {
+        return self.base_url[0..self.base_url_len];
+    }
+
+    pub fn keyText(self: *const Settings) []const u8 {
+        return self.api_key[0..self.api_key_len];
+    }
+
+    pub fn stepsText(self: *const Settings) []const u8 {
+        return self.max_steps[0..self.max_steps_len];
+    }
+
+    pub fn mcpHttpText(self: *const Settings) []const u8 {
+        return self.mcp_http[0..self.mcp_http_len];
+    }
+
+    pub fn mcpStdioText(self: *const Settings) []const u8 {
+        return self.mcp_stdio[0..self.mcp_stdio_len];
+    }
+
+    pub fn noticeText(self: *const Settings) []const u8 {
+        return self.notice[0..self.notice_len];
+    }
+
+    pub fn jsonText(self: *const Settings) []const u8 {
+        return self.json[0..self.json_len];
+    }
+
+    pub fn modelsView(self: *const Settings) []const Model {
+        return self.models[0..self.model_count];
+    }
+};
 
 pub const Pump = struct {
     ctx: ?*anyopaque = null,
@@ -105,6 +199,16 @@ pub const ViewModel = struct {
     open_pending: [max_id:0]u8 = [_:0]u8{0} ** max_id,
     open_pending_len: usize = 0,
 
+    settings: Settings = .{},
+    /// One field per editable setting, in the order of `settings_fields`.
+    settings_boxes: [settings_fields.len]input.Field = undefined,
+    settings_ctxs: [settings_fields.len]SettingsCtx = undefined,
+    settings_json: input.Field = undefined,
+    /// The model the open chat asks, as the backend reports it.
+    showing_model: [64:0]u8 = [_:0]u8{0} ** 64,
+    showing_model_len: usize = 0,
+    model_ctxs: [8]ModelCtx = undefined,
+
     /// Where a folder the picker returned is kept until the create request is built.
     picked_cwd: [max_cwd:0]u8 = [_:0]u8{0} ** max_cwd,
     picked_len: usize = 0,
@@ -122,6 +226,18 @@ pub const ViewModel = struct {
     row_ctxs: [max_chats]RowCtx = undefined,
 
     pub const RowCtx = struct {
+        vm: *ViewModel,
+        index: usize,
+    };
+
+    /// Which field a settings edit belongs to: the callback gets one of these, never a closure.
+    pub const SettingsCtx = struct {
+        vm: *ViewModel,
+        which: settingsInputs,
+    };
+
+    /// A model chip's click, by index into the settings list.
+    pub const ModelCtx = struct {
         vm: *ViewModel,
         index: usize,
     };
@@ -172,9 +288,19 @@ pub const ViewModel = struct {
             .on_submit = .{ .f = onSubmit, .ctx = self },
         };
         self.field.bind();
+        inline for (settings_fields, 0..) |entry, index| {
+            self.settings_ctxs[index] = .{ .vm = self, .which = @enumFromInt(index) };
+            self.settings_boxes[index] = settingsField(entry.id, theme, &self.settings_ctxs[index]);
+        }
+        self.settings_json = settingsField("settings.json", theme, &self.settings_ctxs[0]);
+        self.settings_json.h = .{ .fixed = 132 };
+        self.settings_json.multiline = true;
+        self.settings_json.on_change = .{ .f = jsonChanged, .ctx = self };
         self.started = true;
         self.say("looking for agent-pabrik…", .{});
         self.refreshList();
+        // The model list is what the header offers, so it is read before any chat is opened.
+        self.readBackendSettings();
         glinlandui.frame.setFocus(field_id);
     }
 
@@ -352,6 +478,10 @@ pub const ViewModel = struct {
         if (!self.started) return;
         self.collect();
         self.drain();
+        if (self.work == null and self.settings.refresh_pending) {
+            self.settings.refresh_pending = false;
+            self.readBackendSettings();
+        }
         if (self.work == null and self.pendingOpen().len > 0) {
             const wanted = self.pendingOpen();
             var buffer: [max_id:0]u8 = [_:0]u8{0} ** max_id;
@@ -448,11 +578,21 @@ pub const ViewModel = struct {
     }
 
     fn apply(self: *ViewModel, kind: job.Kind, answer: api.Result) void {
-        if (answer.failed) return self.fail(answer);
+        if (answer.failed) return self.fail(kind, answer);
         switch (kind) {
             .list => if (answer.ok()) self.readList(answer.body) else self.refuse(answer),
             .show => if (answer.ok()) self.readShow(answer.body) else self.refuse(answer),
             .create => if (answer.ok()) self.readCreated(answer.body) else self.refuse(answer),
+            .settings => if (answer.ok()) {
+                self.readSettings(answer.body);
+                // The registry is the other half of what this pane shows.
+                const pending = self.beginJob(.tools) orelse return;
+                pending.request = .{ .path = "/api/tools" };
+                pending.start(self.transport);
+            } else self.settingsRefused(),
+            .tools => if (answer.ok()) self.readTools(answer.body) else {},
+            .save => if (answer.ok()) self.settingsSaved(answer.body) else self.settingsRefused(),
+            .switch_model => if (answer.ok()) self.readSwitched(answer.body) else self.refuse(answer),
             .send => if (answer.status == 202) {
                 self.running = true;
                 self.status = .running;
@@ -462,10 +602,27 @@ pub const ViewModel = struct {
         }
     }
 
-    fn fail(self: *ViewModel, answer: api.Result) void {
-        self.status = .failed;
+    fn fail(self: *ViewModel, kind: job.Kind, answer: api.Result) void {
         self.running = false;
+        if (isSettings(kind)) {
+            self.settings.notice_len = putInto(self.settings.notice[0..], answer.error_message);
+            return;
+        }
+        self.status = .failed;
         self.say("{s}", .{answer.error_message});
+    }
+
+    fn isSettings(kind: job.Kind) bool {
+        return kind == .settings or kind == .tools or kind == .save;
+    }
+
+    fn settingsRefused(self: *ViewModel) void {
+        self.settings.notice_len = putInto(self.settings.notice[0..], "the backend refused that change");
+    }
+
+    fn settingsSaved(self: *ViewModel, body: []const u8) void {
+        self.readSettings(body);
+        self.settings.notice_len = putInto(self.settings.notice[0..], "saved — the next run uses it");
     }
 
     fn refuse(self: *ViewModel, answer: api.Result) void {
@@ -547,6 +704,7 @@ pub const ViewModel = struct {
 
         self.showing_title = read.session.title;
         self.showing_cwd = read.session.cwd;
+        self.showing_model_len = putInto(self.showing_model[0..], read.session.model);
         if (read.session.id.len > 0) self.remember(read.session.id);
         self.running = !endedTurn(read.messages);
         self.status = if (self.running) .running else .idle;
@@ -597,6 +755,180 @@ pub const ViewModel = struct {
         }
         if (message.content.len == 0) return;
         self.pushLine(role, message.content);
+    }
+
+    // ---- settings -----------------------------------------------------------------------------
+
+    /// The Settings button: read what the backend says, then show the pane that edits it.
+    pub fn openSettings(self: *ViewModel) void {
+        self.settings.open = true;
+        self.settings.notice_len = putInto(self.settings.notice[0..], "reading the backend's settings…");
+        glinlandui.frame.setFocus(settings_fields[0].id);
+        self.readBackendSettings();
+    }
+
+    pub fn closeSettings(self: *ViewModel) void {
+        self.settings.open = false;
+        glinlandui.frame.setFocus(field_id);
+    }
+
+    pub fn chooseProvider(self: *ViewModel, provider: Provider) void {
+        self.settings.provider = provider;
+    }
+
+    fn readBackendSettings(self: *ViewModel) void {
+        if (self.work != null) {
+            self.settings.refresh_pending = true;
+            return;
+        }
+        const pending = self.beginJob(.settings) orelse return;
+        pending.request = .{ .path = "/api/config" };
+        pending.start(self.transport);
+        self.pump.set(true);
+    }
+
+    /// Save is one PATCH built from the form: the backend installs it, and the pane shows what it accepted.
+    pub fn saveSettings(self: *ViewModel) void {
+        if (self.work != null) return;
+        if (self.settings.modelText().len == 0) {
+            self.settings.notice_len = putInto(self.settings.notice[0..], "a model name is required");
+            return;
+        }
+        var patch: wire.Patch = .{
+            .provider = @tagName(self.settings.provider),
+            .model = self.settings.modelText(),
+            .base_url = self.settings.baseText(),
+            .max_steps = std.fmt.parseInt(usize, self.settings.stepsText(), 10) catch 8,
+        };
+        if (self.settings.keyText().len > 0) patch.api_key = self.settings.keyText();
+        self.sendPatch(patch);
+    }
+
+    /// The other way in: the JSON box is parsed as it stands, so a pasted document is a change.
+    pub fn applyJson(self: *ViewModel) void {
+        if (self.work != null) return;
+        const text = self.settings.jsonText();
+        if (text.len == 0) {
+            self.settings.notice_len = putInto(self.settings.notice[0..], "the JSON box is empty");
+            return;
+        }
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const read = wire.patch(arena.allocator(), text) catch {
+            self.settings.notice_len = putInto(self.settings.notice[0..], "that is not a JSON settings object");
+            return;
+        };
+        self.sendPatch(read);
+    }
+
+    /// Copy the document out, so it can be pasted into a file or another window.
+    pub fn copyJson(self: *ViewModel) void {
+        const text = self.settings.jsonText();
+        if (text.len == 0) return;
+        glinlandui.clipboard.write(text);
+        self.settings.notice_len = putInto(self.settings.notice[0..], "copied the settings JSON");
+    }
+
+    fn sendPatch(self: *ViewModel, patch: wire.Patch) void {
+        const pending = self.beginJob(.save) orelse return;
+        const body = patch.body(pending.arena()) catch {
+            self.abandon(pending);
+            return;
+        };
+        pending.request = .{ .method = "PATCH", .path = "/api/config", .body = body };
+        pending.start(self.transport);
+        self.pump.set(true);
+        self.settings.notice_len = putInto(self.settings.notice[0..], "saving…");
+    }
+
+    /// This chat only: the next run asks the new model, every other chat keeps its own.
+    pub fn chooseModel(self: *ViewModel, name: []const u8) void {
+        if (self.work != null or name.len == 0 or self.wantedId().len == 0) return;
+        if (std.mem.eql(u8, name, self.showingModel())) return;
+        const pending = self.beginJob(.switch_model) orelse return;
+        const arena = pending.arena();
+        const quoted = quote(arena, name) catch return self.abandon(pending);
+        const body = std.fmt.allocPrint(arena, "{{\"model\":{s}}}", .{quoted}) catch return self.abandon(pending);
+        const path = std.fmt.allocPrint(arena, "/api/sessions/{s}", .{self.wantedId()}) catch return self.abandon(pending);
+        pending.request = .{ .method = "PATCH", .path = path, .body = body };
+        pending.start(self.transport);
+        self.pump.set(true);
+        self.say("this chat now asks {s}", .{name});
+    }
+
+    pub fn showingModel(self: *const ViewModel) []const u8 {
+        return self.showing_model[0..self.showing_model_len];
+    }
+
+    fn readSwitched(self: *ViewModel, body: []const u8) void {
+        const session = wire.session(self.gpa, body) catch return;
+        defer self.gpa.free(session.id);
+        defer self.gpa.free(session.title);
+        defer self.gpa.free(session.cwd);
+        defer self.gpa.free(session.model);
+        defer self.gpa.free(session.provider);
+        self.showing_model_len = putInto(self.showing_model[0..], session.model);
+        self.say("this chat now asks {s}", .{self.showingModel()});
+        self.refreshList();
+    }
+
+    pub fn setSettingsValue(self: *ViewModel, which: settingsInputs, text: []const u8) void {
+        switch (which) {
+            .model => self.settings.model_len = putInto(self.settings.model[0..], text),
+            .base_url => self.settings.base_url_len = putInto(self.settings.base_url[0..], text),
+            .api_key => self.settings.api_key_len = putInto(self.settings.api_key[0..], text),
+            .max_steps => self.settings.max_steps_len = putInto(self.settings.max_steps[0..], text),
+        }
+    }
+
+    fn readSettings(self: *ViewModel, body: []const u8) void {
+        const read = wire.settings(self.gpa, body) catch {
+            self.settings.notice_len = putInto(self.settings.notice[0..], "the settings came back in a shape this app does not know");
+            return;
+        };
+        defer self.gpa.free(read.provider);
+        defer self.gpa.free(read.model);
+        defer self.gpa.free(read.base_url);
+        defer self.gpa.free(read.mcp.http);
+        defer self.gpa.free(read.mcp.stdio);
+        defer {
+            for (read.models) |name| self.gpa.free(name);
+            self.gpa.free(read.models);
+        }
+
+        self.settings.provider = std.meta.stringToEnum(Provider, read.provider) orelse .scripted;
+        self.settings.model_len = putInto(self.settings.model[0..], read.model);
+        self.settings.base_url_len = putInto(self.settings.base_url[0..], read.base_url);
+        self.settings.api_key_set = read.api_key_set;
+        var steps: [16]u8 = undefined;
+        const written = std.fmt.bufPrint(&steps, "{d}", .{read.max_steps}) catch "";
+        self.settings.max_steps_len = putInto(self.settings.max_steps[0..], written);
+        self.settings.model_count = @min(read.models.len, self.settings.models.len);
+        for (read.models[0..self.settings.model_count], 0..) |name, index| {
+            self.settings.models[index].name_len = putInto(self.settings.models[index].name[0..], name);
+        }
+        var document: [1536]u8 = undefined;
+        self.settings.json_len = putInto(self.settings.json[0..], wire.settingsText(&document, read, read.models));
+        self.settings.mcp_http_len = putInto(self.settings.mcp_http[0..], read.mcp.http);
+        self.settings.mcp_stdio_len = putInto(self.settings.mcp_stdio[0..], read.mcp.stdio);
+        self.settings.api_key_len = 0;
+        self.settings.notice_len = putInto(self.settings.notice[0..], if (read.api_key_set) "the key is set (write a new one to replace it)" else "no key is set");
+    }
+
+    fn readTools(self: *ViewModel, body: []const u8) void {
+        const read = wire.tools(self.gpa, body) catch return;
+        defer {
+            for (read.tools) |entry| {
+                self.gpa.free(entry.name);
+                self.gpa.free(entry.description);
+            }
+            self.gpa.free(read.tools);
+        }
+        self.settings.tool_count = @min(read.tools.len, self.settings.tools.len);
+        for (read.tools[0..self.settings.tool_count], 0..) |entry, index| {
+            self.settings.tools[index].name_len = putInto(self.settings.tools[index].name[0..], entry.name);
+            self.settings.tools[index].description_len = putInto(self.settings.tools[index].description[0..], entry.description);
+        }
     }
 
     // ---- small pieces -------------------------------------------------------------------------
@@ -656,6 +988,42 @@ fn endedTurn(messages: []const wire.Message) bool {
     if (messages.len == 0) return true;
     const last = messages[messages.len - 1];
     return std.mem.eql(u8, last.role, "assistant") and last.tool_calls.len == 0;
+}
+
+/// Copy settings text into a fixed buffer, truncating: a settings value is never worth an allocation.
+fn putInto(destination: []u8, text: []const u8) usize {
+    const take = @min(text.len, destination.len);
+    @memcpy(destination[0..take], text[0..take]);
+    return take;
+}
+
+fn settingsField(id: []const u8, theme: glinlandui.theme.Theme, ctx: *ViewModel.SettingsCtx) input.Field {
+    return .{
+        .id = .{ .text = id },
+        .font_size = theme.type_scale.body,
+        .bg = theme.colors.surface,
+        .fg = theme.colors.text,
+        .sel_bg = theme.colors.surface_variant,
+        .sel_fg = theme.colors.text,
+        .caret_fg = theme.colors.primary,
+        .focus_ring = theme.colors.primary,
+        .radius = glinlandui.props.Radius.all(6),
+        .pad = glinlandui.props.Pad.axes(8, 10),
+        .border = .{ .width = .{ .px = 1 }, .color = theme.colors.divider },
+        .w = .grow,
+        .h = .{ .fixed = 32 },
+        .on_change = .{ .f = settingsChanged, .ctx = ctx },
+    };
+}
+
+fn jsonChanged(raw: ?*anyopaque, text: []const u8) void {
+    const self: *ViewModel = @ptrCast(@alignCast(raw.?));
+    self.settings.json_len = putInto(self.settings.json[0..], text);
+}
+
+fn settingsChanged(raw: ?*anyopaque, text: []const u8) void {
+    const ctx: *ViewModel.SettingsCtx = @ptrCast(@alignCast(raw.?));
+    ctx.vm.setSettingsValue(ctx.which, text);
 }
 
 fn quote(arena: std.mem.Allocator, text: []const u8) ![]const u8 {

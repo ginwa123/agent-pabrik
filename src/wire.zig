@@ -40,6 +40,55 @@ pub const Posted = struct {
     message: Message = .{},
 };
 
+/// What the backend says about itself: what a run will use, and where MCP answers.
+pub const Settings = struct {
+    provider: []const u8 = "",
+    model: []const u8 = "",
+    base_url: []const u8 = "",
+    max_steps: usize = 8,
+    shell_timeout_sec: u32 = 30,
+    api_key_set: bool = false,
+    /// The models a chat may pick from.
+    models: []const []const u8 = &.{},
+    mcp: Mcp = .{},
+
+    pub const Mcp = struct {
+        http: []const u8 = "",
+        stdio: []const u8 = "",
+    };
+};
+
+/// A settings change as both the form and the JSON box express it: absent fields are not sent.
+pub const Patch = struct {
+    provider: ?[]const u8 = null,
+    model: ?[]const u8 = null,
+    base_url: ?[]const u8 = null,
+    api_key: ?[]const u8 = null,
+    max_steps: ?usize = null,
+    shell_timeout_sec: ?u32 = null,
+
+    /// The body `PATCH /api/config` takes: one object, only the fields that were named.
+    pub fn body(self: Patch, arena: std.mem.Allocator) ![]const u8 {
+        var out: std.Io.Writer.Allocating = .init(arena);
+        errdefer out.deinit();
+        try std.json.Stringify.value(self, .{ .emit_null_optional_fields = false }, &out.writer);
+        return out.toOwnedSlice();
+    }
+};
+
+pub fn patch(arena: std.mem.Allocator, body: []const u8) !Patch {
+    return parse(Patch, arena, body);
+}
+
+pub const Tool = struct {
+    name: []const u8 = "",
+    description: []const u8 = "",
+};
+
+pub const Tools = struct {
+    tools: []const Tool = &.{},
+};
+
 const options: std.json.ParseOptions = .{ .allocate = .alloc_always, .ignore_unknown_fields = true };
 
 fn parse(comptime T: type, arena: std.mem.Allocator, body: []const u8) !T {
@@ -60,6 +109,38 @@ pub fn session(arena: std.mem.Allocator, body: []const u8) !Session {
 
 pub fn posted(arena: std.mem.Allocator, body: []const u8) !Posted {
     return parse(Posted, arena, body);
+}
+
+pub fn settings(arena: std.mem.Allocator, body: []const u8) !Settings {
+    return parse(Settings, arena, body);
+}
+
+pub fn tools(arena: std.mem.Allocator, body: []const u8) !Tools {
+    return parse(Tools, arena, body);
+}
+
+/// The document the JSON box shows and accepts: what a run uses, and the models a chat may pick,
+/// without the key — a document that can be copied out, edited and pasted back.
+pub fn settingsText(buffer: []u8, values: Settings, models: []const []const u8) []const u8 {
+    var list: [512]u8 = undefined;
+    var length: usize = 0;
+    length += add(&list, length, ",\"models\":[");
+    for (models, 0..) |name, index| {
+        if (index > 0) length += add(&list, length, ",");
+        length += (std.fmt.bufPrint(list[length..], "\"{s}\"", .{name}) catch return "").len;
+    }
+    length += add(&list, length, "]");
+    return std.fmt.bufPrint(
+        buffer,
+        "{{\"provider\":\"{s}\",\"model\":\"{s}\",\"base_url\":\"{s}\",\"max_steps\":{d},\"shell_timeout_sec\":{d}{s}}}",
+        .{ values.provider, values.model, values.base_url, values.max_steps, values.shell_timeout_sec, list[0..length] },
+    ) catch "";
+}
+
+fn add(buffer: []u8, at: usize, text: []const u8) usize {
+    if (at + text.len > buffer.len) return 0;
+    @memcpy(buffer[at..][0..text.len], text);
+    return text.len;
 }
 
 /// The human half of a tool's JSON report: its `output`, or the raw text when it is not one.
@@ -118,6 +199,52 @@ test "a tool report is shown as the command's output, not as its JSON" {
 
     try std.testing.expect(std.mem.indexOf(u8, toolOutput(arena.allocator(), report), "$ pwd") != null);
     try std.testing.expectEqualStrings("not a report", toolOutput(arena.allocator(), "not a report"));
+}
+
+test "the backend's settings are read with the MCP entry points" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const body =
+        \\{"provider":"openai","model":"gpt-5","base_url":"https://api.openai.com/v1","max_steps":4,"shell_timeout_sec":30,"api_key_set":true,"data_dir":"/tmp/x","mcp":{"http":"http://127.0.0.1:8791/mcp","stdio":"agent-pabrik mcp"}}
+    ;
+    const read = try settings(arena.allocator(), body);
+
+    try std.testing.expectEqualStrings("openai", read.provider);
+    try std.testing.expectEqualStrings("gpt-5", read.model);
+    try std.testing.expectEqual(@as(usize, 4), read.max_steps);
+    try std.testing.expect(read.api_key_set);
+    try std.testing.expectEqualStrings("http://127.0.0.1:8791/mcp", read.mcp.http);
+}
+
+test "a settings body names only the fields that changed, so a paste is a change" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const body = try (Patch{ .model = "gpt-5", .max_steps = 4 }).body(arena.allocator());
+
+    try std.testing.expectEqualStrings("{\"model\":\"gpt-5\",\"max_steps\":4}", body);
+}
+
+test "a pasted settings document is read back as the change it describes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const read = try patch(arena.allocator(), "{\"provider\":\"openai\",\"model\":\"gpt-5\",\"api_key\":\"sk-x\"}");
+
+    try std.testing.expectEqualStrings("openai", read.provider.?);
+    try std.testing.expectEqualStrings("sk-x", read.api_key.?);
+    try std.testing.expect(read.max_steps == null);
+}
+
+test "the tool registry is read as names and descriptions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const read = try tools(arena.allocator(), "{\"tools\":[{\"name\":\"command\",\"description\":\"run one\",\"parameters\":{}}]}");
+
+    try std.testing.expectEqual(@as(usize, 1), read.tools.len);
+    try std.testing.expectEqualStrings("command", read.tools[0].name);
 }
 
 test "a chat is titled after the folder it will work in" {

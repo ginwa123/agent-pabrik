@@ -35,6 +35,8 @@ pub fn main(init: std.process.Init) !void {
     const app = try ui.app.App.init(gpa, init.io, .{ .base_url = base_url });
     defer app.deinit();
     app.start();
+    // `--settings` opens the window on that pane, which is also how a screenshot of it is taken.
+    if (flag(init.minimal.args, gpa, "--settings") != null) app.vm.openSettings();
 
     var host = try glinlandui.host.Host.init(gpa, app, ui.app.App.content);
     defer host.deinit();
@@ -99,11 +101,12 @@ const usage =
     \\usage:
     \\  agent-pabrik-ui [--base-url URL]
     \\  agent-pabrik-ui --smoke [--base-url URL] [--cwd DIR] [--prompt TEXT]
+    \\  agent-pabrik-ui --settings
     \\
     \\  The backend defaults to http://127.0.0.1:8791 (start it with `agent-pabrik serve`).
     \\  New chat picks a folder; the agent runs its tools there.
     \\  --smoke runs one real REST round trip with no window and prints the transcript.
     \\
-    \\flags: --base-url URL, --smoke, --cwd DIR, --prompt TEXT, --version, --help
+    \\flags: --base-url URL, --settings, --smoke, --cwd DIR, --prompt TEXT, --version, --help
     \\
 ;
