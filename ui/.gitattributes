@@ -1,0 +1,7 @@
+# Keep LF in the checkout on every runner: `zig fmt` wants it, and a CRLF checkout fails the Windows leg.
+* text=auto eol=lf
+*.zig text eol=lf
+*.zon text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.ttf binary
