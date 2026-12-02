@@ -41,6 +41,11 @@ pub const App = struct {
     base_url_len: usize = 0,
     api_key_buf: [256]u8 = undefined,
     api_key_len: usize = 0,
+    models_buf: [8][128]u8 = undefined,
+    models_lens: [8]usize = [_]usize{0} ** 8,
+    // The slice the config points at must outlive the call that installs it, so it lives here.
+    models_ptrs: [8][]const u8 = undefined,
+    models_count: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, config: config_mod.Config) !*App {
         try std.Io.Dir.cwd().createDirPath(io, config.data_dir);
@@ -94,6 +99,23 @@ pub const App = struct {
         };
     }
 
+    /// The model this one session asks: its own, on the endpoint the config names. Built per run because
+    /// two chats may be on two models at the same time, and neither may overwrite the other's.
+    pub fn modelFor(self: *App, scratch: std.mem.Allocator, session: *service_mod.Session) !provider.Provider {
+        return switch (self.config.provider) {
+            .scripted => self.demo.asProvider(),
+            .openai => blk: {
+                const remote = try scratch.create(openai.OpenAi);
+                remote.* = .{
+                    .base_url = self.config.base_url,
+                    .api_key = self.config.api_key,
+                    .model = if (session.model.len > 0) session.model else self.config.model,
+                };
+                break :blk remote.asProvider();
+            },
+        };
+    }
+
     /// Claim the session and let a detached thread run the loop. Events reach watchers over SSE as they happen.
     pub fn spawnRun(self: *App, session: *service_mod.Session) !bool {
         if (!try self.sessions.beginRun(session.id)) return false;
@@ -116,7 +138,7 @@ pub const App = struct {
         return loop.run(.{
             .allocator = allocator,
             .io = self.io,
-            .model = try self.model(allocator),
+            .model = try self.modelFor(allocator, session),
             .tools = self.registry,
             .conversation = session.conversation(),
             .clock = self.clock,
@@ -129,6 +151,8 @@ pub const App = struct {
     /// What the window may change at runtime. Everything else is a process setting and stays on the command line.
     pub const Settings = struct {
         provider: ?config_mod.ProviderKind = null,
+        /// The models a chat may pick from; a phrase per entry, at most eight.
+        models: ?[]const []const u8 = null,
         model: ?[]const u8 = null,
         base_url: ?[]const u8 = null,
         api_key: ?[]const u8 = null,
@@ -136,7 +160,7 @@ pub const App = struct {
         shell_timeout_sec: ?u32 = null,
     };
 
-    pub const SettingsFailure = error{ ModelTooLong, BaseUrlTooLong, ApiKeyTooLong, InvalidBaseUrl };
+    pub const SettingsFailure = error{ ModelTooLong, BaseUrlTooLong, ApiKeyTooLong, InvalidBaseUrl, TooManyModels };
 
     /// Install a change now: the next run uses it, and so does every session created from here on.
     pub fn apply(self: *App, settings: Settings) SettingsFailure!void {
@@ -156,6 +180,16 @@ pub const App = struct {
             self.api_key_len = copySetting(self.api_key_buf[0..], api_key);
             self.config.api_key = self.api_key_buf[0..self.api_key_len];
         }
+        if (settings.models) |models| {
+            if (models.len > self.models_buf.len) return error.TooManyModels;
+            self.models_count = models.len;
+            for (models, 0..) |name, index| {
+                if (name.len > self.models_buf[index].len) return error.ModelTooLong;
+                self.models_lens[index] = copySetting(self.models_buf[index][0..], name);
+            }
+            for (0..self.models_count) |index| self.models_ptrs[index] = self.models_buf[index][0..self.models_lens[index]];
+            self.config.models = self.models_ptrs[0..self.models_count];
+        }
         if (settings.provider) |kind| self.config.provider = kind;
         if (settings.max_steps) |max_steps| self.config.max_steps = max_steps;
         if (settings.shell_timeout_sec) |timeout| self.config.shell_timeout_sec = timeout;
@@ -171,6 +205,14 @@ pub const App = struct {
         self.registry = .{ .tools = &self.tools };
     }
 
+    /// The models a chat may pick from: what the config lists, or just its default.
+    pub fn modelChoices(self: *App, allocator: std.mem.Allocator) ![]const []const u8 {
+        if (self.config.models.len > 0) return self.config.models;
+        const only = try allocator.alloc([]const u8, 1);
+        only[0] = self.config.model;
+        return only;
+    }
+
     /// The settings as the window reads them: the API key is never sent back, only whether one is set.
     pub fn settingsJson(self: *App, allocator: std.mem.Allocator) ![]u8 {
         return json.stringify(allocator, .{
@@ -180,6 +222,7 @@ pub const App = struct {
             .max_steps = self.config.max_steps,
             .shell_timeout_sec = self.config.shell_timeout_sec,
             .api_key_set = self.config.api_key.len > 0,
+            .models = self.modelChoices(allocator) catch &.{},
             .data_dir = self.config.data_dir,
             .mcp = .{
                 .http = try std.fmt.allocPrint(allocator, "http://{s}:{d}/mcp", .{ self.config.host, self.config.port }),
@@ -229,7 +272,7 @@ test "an app opens its database, offers exactly one tool and keeps the sessions 
 
     try std.testing.expectEqual(@as(usize, 1), app.registry.tools.len);
     try std.testing.expectEqualStrings("command", app.registry.tools[0].definition.name);
-    const session = try app.sessions.create("kept", "");
+    const session = try app.sessions.create("kept", "", "");
     try std.testing.expect((try app.sessions.load(session.id)) != null);
 }
 
@@ -253,7 +296,7 @@ test "a settings change is what the next run and the next session use" {
     try std.testing.expectEqualStrings("gpt-5", app.remote.model);
     try std.testing.expectEqualStrings("gpt-5", app.sessions.model);
     try std.testing.expectEqualStrings("openai", app.sessions.provider);
-    const session = try app.sessions.create("after", "");
+    const session = try app.sessions.create("after", "", "");
     try std.testing.expectEqualStrings("gpt-5", session.model);
 }
 
@@ -289,4 +332,29 @@ test "the settings the window reads never carry the key itself" {
     try std.testing.expect(std.mem.indexOf(u8, body, "sk-secret") == null);
     try std.testing.expect(std.mem.indexOf(u8, body, "\"api_key_set\":true") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "/mcp") != null);
+}
+
+test "each chat keeps its own model, and a switch only touches that chat" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const dir = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{temporary.sub_path});
+
+    const app = try App.init(allocator, std.testing.io, .{ .data_dir = dir });
+    defer app.deinit();
+    try app.apply(.{ .models = &.{ "gpt-4o-mini", "gpt-5" } });
+
+    const first = try app.sessions.create("one", "", "");
+    const second = try app.sessions.create("two", "", "");
+    try app.sessions.setModel(second.id, "gpt-5");
+
+    try std.testing.expectEqualStrings("gpt-4o-mini", first.model);
+    try std.testing.expectEqualStrings("gpt-5", second.model);
+    // The listing reads the choice back from the row, so a reopened chat keeps it.
+    const reloaded = (try app.sessions.load(second.id)).?;
+    try std.testing.expectEqualStrings("gpt-5", reloaded.model);
+    const choices = try app.modelChoices(allocator);
+    try std.testing.expectEqual(@as(usize, 2), choices.len);
 }

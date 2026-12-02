@@ -62,7 +62,8 @@ pub fn createSession(ctx: Context, req: Request, res: Response) !Response {
     const title = if (document) |value| json.fieldText(value, "title") else "";
     const cwd = if (document) |value| json.fieldText(value, "cwd") else "";
     if (cwd.len > 0 and !std.fs.path.isAbsolute(cwd)) return problem.respond(res.allocator, 422, "Unprocessable Content", "the \"cwd\" must be an absolute directory");
-    const session = app.sessions.create(title, cwd) catch
+    const model = if (document) |value| json.fieldText(value, "model") else "";
+    const session = app.sessions.create(title, cwd, model) catch
         return problem.respond(res.allocator, 500, "Internal Server Error", "the session could not be stored");
     return problem.created(res.allocator, try sessionJson(res.allocator, session));
 }
@@ -102,6 +103,22 @@ pub fn showSession(ctx: Context, req: Request, res: Response) !Response {
     }
     try out.writer.writeAll("]}");
     return problem.json(res.allocator, try out.toOwnedSlice());
+}
+
+/// One chat, one model: the next run of this session asks it, and no other chat is touched.
+pub fn patchSession(ctx: Context, req: Request, res: Response) !Response {
+    const app = attached orelse return problem.respond(res.allocator, 503, "Service Unavailable", "the app is not running");
+    const id = req.params.get("id") orelse return problem.respond(res.allocator, 400, "Bad Request", "the route needs a session id");
+    const session = (app.sessions.load(id) catch null) orelse
+        return problem.respond(res.allocator, 404, "Not Found", "there is no such session");
+    const body = json.parse(SettingsBody, ctx.allocator, req.body) catch
+        return problem.respond(res.allocator, 400, "Bad Request", "the body is not valid JSON");
+    const model = body.model orelse return problem.respond(res.allocator, 400, "Bad Request", "a session change names a \"model\"");
+    const trimmed = std.mem.trim(u8, model, " \t");
+    if (trimmed.len == 0) return problem.respond(res.allocator, 422, "Unprocessable Content", "the model must not be empty");
+    app.sessions.setModel(id, trimmed) catch
+        return problem.respond(res.allocator, 500, "Internal Server Error", "the session could not be updated");
+    return problem.json(res.allocator, try sessionJson(res.allocator, (app.sessions.load(id) catch null) orelse session));
 }
 
 pub fn deleteSession(ctx: Context, req: Request, res: Response) !Response {
@@ -163,6 +180,7 @@ pub fn eventStream(ctx: Context, req: Request, res: Response) !Response {
 pub const SettingsBody = struct {
     provider: ?[]const u8 = null,
     model: ?[]const u8 = null,
+    models: ?[]const []const u8 = null,
     base_url: ?[]const u8 = null,
     api_key: ?[]const u8 = null,
     max_steps: ?usize = null,
@@ -190,6 +208,13 @@ pub fn patchConfig(ctx: Context, req: Request, res: Response) !Response {
         if (trimmed.len == 0) return problem.respond(res.allocator, 422, "Unprocessable Content", "the model must not be empty");
         settings.model = trimmed;
     }
+    if (body.models) |models| {
+        if (models.len > 8) return problem.respond(res.allocator, 422, "Unprocessable Content", "at most eight models");
+        for (models) |name| {
+            if (std.mem.trim(u8, name, " \t").len == 0) return problem.respond(res.allocator, 422, "Unprocessable Content", "a model name must not be empty");
+        }
+        settings.models = models;
+    }
     if (body.base_url) |base_url| settings.base_url = std.mem.trim(u8, base_url, " \t");
     if (body.api_key) |api_key| settings.api_key = std.mem.trim(u8, api_key, " \t");
     if (body.max_steps) |max_steps| {
@@ -206,6 +231,7 @@ pub fn patchConfig(ctx: Context, req: Request, res: Response) !Response {
         error.ModelTooLong => "the model name is too long",
         error.BaseUrlTooLong => "the endpoint is too long",
         error.ApiKeyTooLong => "the key is too long",
+        error.TooManyModels => "at most eight models",
     });
     return problem.json(res.allocator, try app.settingsJson(res.allocator));
 }

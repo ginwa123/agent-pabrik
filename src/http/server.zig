@@ -35,6 +35,7 @@ pub fn registerRoutes(router: *kserver.Router) !void {
     try root.post("/api/sessions", handlers.createSession);
     try root.get("/api/sessions", handlers.listSessions);
     try root.get("/api/sessions/:id", handlers.showSession);
+    try root.patch("/api/sessions/:id", handlers.patchSession);
     try root.delete("/api/sessions/:id", handlers.deleteSession);
     try root.post("/api/sessions/:id/messages", handlers.postMessage);
     try root.sse("/api/sessions/:id/events", handlers.eventStream);
@@ -58,6 +59,7 @@ test "every route this server serves is registered and reachable by a client" {
         .{ .method = "POST", .path = "/api/sessions" },
         .{ .method = "GET", .path = "/api/sessions" },
         .{ .method = "GET", .path = "/api/sessions/s_1" },
+        .{ .method = "PATCH", .path = "/api/sessions/s_1" },
         .{ .method = "DELETE", .path = "/api/sessions/s_1" },
         .{ .method = "POST", .path = "/api/sessions/s_1/messages" },
         .{ .method = "GET", .path = "/api/config" },

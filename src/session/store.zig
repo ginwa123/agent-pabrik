@@ -116,6 +116,10 @@ pub const Store = struct {
         );
     }
 
+    pub fn setModel(self: Store, id: []const u8, model: []const u8) Failure!void {
+        try self.db.exec(self.allocator, "UPDATE sessions SET model = $1 WHERE id = $2", &.{ model, id });
+    }
+
     pub fn touch(self: Store, id: []const u8, updated_at: i64) Failure!void {
         var updated: [24]u8 = undefined;
         try self.db.exec(
