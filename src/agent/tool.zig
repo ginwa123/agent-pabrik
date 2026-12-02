@@ -22,6 +22,8 @@ pub const Context = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     call: Call,
+    /// The session's working directory: what a tool that runs somewhere starts from.
+    cwd: []const u8 = "",
 };
 
 pub const Tool = struct {

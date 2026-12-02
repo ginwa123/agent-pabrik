@@ -106,7 +106,7 @@ fn runOnce(gpa: std.mem.Allocator, app: *app_mod.App, parsed: args_mod.Parsed, s
             };
             break :blk existing;
         }
-        break :blk try app.sessions.create(parsed.prompt);
+        break :blk try app.sessions.create(parsed.prompt, parsed.cwd);
     };
     if (parsed.prompt.len > 0) {
         try session.conversation().append(session.conversation().ptr, .{

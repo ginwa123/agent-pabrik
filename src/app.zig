@@ -114,6 +114,7 @@ pub const App = struct {
             .clock = self.clock,
             .sink = sink,
             .max_steps = self.config.max_steps,
+            .cwd = session.cwd,
         });
     }
 };
@@ -153,6 +154,6 @@ test "an app opens its database, offers exactly one tool and keeps the sessions 
 
     try std.testing.expectEqual(@as(usize, 1), app.registry.tools.len);
     try std.testing.expectEqualStrings("command", app.registry.tools[0].definition.name);
-    const session = try app.sessions.create("kept");
+    const session = try app.sessions.create("kept", "");
     try std.testing.expect((try app.sessions.load(session.id)) != null);
 }

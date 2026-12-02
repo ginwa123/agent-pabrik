@@ -14,6 +14,7 @@ pub const Session = struct {
     title: []const u8,
     model: []const u8,
     provider: []const u8,
+    cwd: []const u8,
     created_at: i64,
     updated_at: i64,
     entries: std.ArrayList(message.Message) = .empty,
@@ -30,6 +31,7 @@ pub const Session = struct {
             .title = "",
             .model = "",
             .provider = "",
+            .cwd = "",
             .created_at = row.created_at,
             .updated_at = row.updated_at,
         };
@@ -38,6 +40,7 @@ pub const Session = struct {
         self.title = try arena.dupe(u8, row.title);
         self.model = try arena.dupe(u8, row.model);
         self.provider = try arena.dupe(u8, row.provider);
+        self.cwd = try arena.dupe(u8, row.cwd);
         for (history) |entry| try self.entries.append(arena, entry);
         return self;
     }
@@ -128,7 +131,7 @@ pub const Service = struct {
         self.running.deinit();
     }
 
-    pub fn create(self: *Service, title: []const u8) !*Session {
+    pub fn create(self: *Service, title: []const u8, cwd: []const u8) !*Session {
         const id = try self.ids.next(self.allocator, "s");
         defer self.allocator.free(id);
         const now = self.clock.nowMs();
@@ -137,6 +140,7 @@ pub const Service = struct {
             .title = if (title.len > 0) title else "untitled",
             .model = self.model,
             .provider = self.provider,
+            .cwd = cwd,
             .created_at = now,
             .updated_at = now,
             .message_count = 0,
@@ -227,7 +231,7 @@ test "a created session can be read back with its metadata" {
     var service = fixture.service(std.testing.allocator);
     defer service.deinit();
 
-    const created = try service.create("first task");
+    const created = try service.create("first task", "");
     const loaded = (try service.load(created.id)).?;
 
     try std.testing.expectEqualStrings("first task", loaded.title);
@@ -240,7 +244,7 @@ test "a message appended to a session is readable after the session is reloaded 
     defer fixture.deinit();
     var service = fixture.service(std.testing.allocator);
     defer service.deinit();
-    const session = try service.create("chat");
+    const session = try service.create("chat", "");
 
     try session.conversation().append(session.conversation().ptr, .{ .role = .user, .content = "hello there", .at_ms = 100 });
 
@@ -254,7 +258,7 @@ test "a run in flight refuses a second one on the same session" {
     defer fixture.deinit();
     var service = fixture.service(std.testing.allocator);
     defer service.deinit();
-    const session = try service.create("busy");
+    const session = try service.create("busy", "");
 
     const first = try service.beginRun(session.id);
     const second = try service.beginRun(session.id);
@@ -271,7 +275,7 @@ test "removing a session takes it out of both the listing and the cache" {
     defer fixture.deinit();
     var service = fixture.service(std.testing.allocator);
     defer service.deinit();
-    const session = try service.create("throwaway");
+    const session = try service.create("throwaway", "");
 
     try service.remove(session.id);
 
@@ -289,8 +293,8 @@ test "the listing shows the newest session first" {
     defer fixture.deinit();
     var service = fixture.service(std.testing.allocator);
     defer service.deinit();
-    const older = try service.create("older");
-    const newer = try service.create("newer");
+    const older = try service.create("older", "");
+    const newer = try service.create("newer", "");
 
     const rows = try service.list(std.testing.allocator);
     defer {

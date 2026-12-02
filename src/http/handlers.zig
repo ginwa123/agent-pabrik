@@ -55,8 +55,12 @@ pub fn listTools(_: Context, _: Request, res: Response) !Response {
 
 pub fn createSession(ctx: Context, req: Request, res: Response) !Response {
     const app = attached orelse return problem.respond(res.allocator, 503, "Service Unavailable", "the app is not running");
-    const title = if (req.body.len == 0) "" else json.fieldText(try json.parse(std.json.Value, ctx.allocator, req.body), "title");
-    const session = app.sessions.create(title) catch
+    const document = if (req.body.len == 0) null else json.parse(std.json.Value, ctx.allocator, req.body) catch
+        return problem.respond(res.allocator, 400, "Bad Request", "the body is not valid JSON");
+    const title = if (document) |value| json.fieldText(value, "title") else "";
+    const cwd = if (document) |value| json.fieldText(value, "cwd") else "";
+    if (cwd.len > 0 and !std.fs.path.isAbsolute(cwd)) return problem.respond(res.allocator, 422, "Unprocessable Content", "the \"cwd\" must be an absolute directory");
+    const session = app.sessions.create(title, cwd) catch
         return problem.respond(res.allocator, 500, "Internal Server Error", "the session could not be stored");
     return problem.created(res.allocator, try sessionJson(res.allocator, session));
 }
@@ -167,6 +171,7 @@ const SessionBody = struct {
     title: []const u8,
     model: []const u8,
     provider: []const u8,
+    cwd: []const u8,
     created_at: i64,
     updated_at: i64,
     message_count: usize,
@@ -183,6 +188,7 @@ fn sessionJson(allocator: std.mem.Allocator, session: *service_mod.Session) ![]u
         .title = session.title,
         .model = session.model,
         .provider = session.provider,
+        .cwd = session.cwd,
         .created_at = session.created_at,
         .updated_at = session.updated_at,
         .message_count = session.entries.items.len,
@@ -198,5 +204,7 @@ fn writeRow(writer: *std.Io.Writer, row: store_mod.Row) !void {
     try std.json.Stringify.value(row.model, .{}, writer);
     try writer.writeAll(",\"provider\":");
     try std.json.Stringify.value(row.provider, .{}, writer);
+    try writer.writeAll(",\"cwd\":");
+    try std.json.Stringify.value(row.cwd, .{}, writer);
     try writer.print(",\"created_at\":{d},\"updated_at\":{d},\"message_count\":{d}}}", .{ row.created_at, row.updated_at, row.message_count });
 }

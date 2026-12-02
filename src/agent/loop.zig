@@ -49,6 +49,8 @@ pub const Deps = struct {
     sink: ?Sink = null,
     max_steps: usize = 8,
     system_prompt: []const u8 = provider.system_prompt,
+    /// The session's working directory, handed to every tool call that does not name one.
+    cwd: []const u8 = "",
 };
 
 pub const Outcome = struct {
@@ -101,6 +103,7 @@ pub fn run(deps: Deps) !Outcome {
                 .allocator = scratch.allocator(),
                 .io = deps.io,
                 .call = .{ .id = call.id, .name = call.name, .arguments = call.arguments },
+                .cwd = deps.cwd,
             });
             executed += 1;
             emit(deps.sink, .{ .tool_finished = .{ .id = call.id, .name = call.name, .ok = outcome.ok, .output = outcome.output } });

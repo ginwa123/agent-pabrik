@@ -8,7 +8,7 @@ pub const name = "command";
 pub const description = "Run a shell command and return its combined output.";
 
 pub const parameters =
-    \\{"type":"object","properties":{"command":{"type":"string","description":"The shell command to run."},"cwd":{"type":"string","description":"Absolute directory to run it in; defaults to the server's."},"timeout_sec":{"type":"integer","description":"Seconds before the command is killed."}},"required":["command"]}
+    \\{"type":"object","properties":{"command":{"type":"string","description":"The shell command to run."},"cwd":{"type":"string","description":"Absolute directory to run it in; defaults to the session's working directory."},"timeout_sec":{"type":"integer","description":"Seconds before the command is killed."}},"required":["command"]}
 ;
 
 pub const definition = tool.Definition{
@@ -80,7 +80,7 @@ pub const Runner = struct {
 
         const report = self.run(ctx.allocator, .{
             .command = command,
-            .cwd = arguments.cwd orelse "",
+            .cwd = arguments.cwd orelse ctx.cwd,
             .timeout_sec = arguments.timeout_sec,
         }) catch |err| switch (err) {
             error.EmptyCommand => return .{ .ok = false, .output = "the command tool needs a non-empty \"command\" argument" },
@@ -371,4 +371,24 @@ test "a tool call with no command argument fails without spawning anything" {
 
     try std.testing.expect(!outcome.ok);
     try std.testing.expect(std.mem.indexOf(u8, outcome.output, "command") != null);
+}
+
+test "the session's working directory is used when the call names none" {
+    const windows = builtin.os.tag == .windows;
+    const folder = if (windows) "C:\\Windows" else "/usr";
+    const probe = if (windows) "cd" else "pwd";
+    var runner = Runner.init(std.testing.io, .{});
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const outcome = try runner.asTool().run(.{
+        .allocator = arena.allocator(),
+        .io = std.testing.io,
+        .cwd = folder,
+        .call = .{ .name = name, .arguments = try std.fmt.allocPrint(arena.allocator(), "{{\"command\":\"{s}\"}}", .{probe}) },
+    });
+
+    try std.testing.expect(outcome.ok);
+    const marker = if (windows) "Windows" else folder;
+    try std.testing.expect(std.mem.indexOf(u8, outcome.output, marker) != null);
 }

@@ -7,6 +7,7 @@ pub const Parsed = struct {
     verb: Verb = .help,
     prompt: []const u8 = "",
     session_id: []const u8 = "",
+    cwd: []const u8 = "",
     config_path: []const u8 = "",
     overrides: config_mod.Overrides = .{},
 };
@@ -60,6 +61,8 @@ pub fn parse(argv: []const []const u8) Failure!Parsed {
             parsed.prompt = value;
         } else if (std.mem.eql(u8, argument, "--session")) {
             parsed.session_id = value;
+        } else if (std.mem.eql(u8, argument, "--cwd")) {
+            parsed.cwd = value;
         } else {
             return error.UnknownFlag;
         }
@@ -88,7 +91,7 @@ pub const usage =
     \\
     \\usage:
     \\  agent-pabrik serve [--host H] [--port P] [--data-dir DIR] [--provider scripted|openai]
-    \\  agent-pabrik run --prompt "…" [--session ID] [--max-steps N]
+    \\  agent-pabrik run --prompt "…" [--cwd DIR] [--session ID] [--max-steps N]
     \\  agent-pabrik sessions
     \\  agent-pabrik show <session-id>
     \\  agent-pabrik tools
