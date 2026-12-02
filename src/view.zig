@@ -225,7 +225,7 @@ fn transcript(scope: *Scope) void {
 fn transcriptChildren(scope: *Scope) void {
     const vm = scope.vm;
     const t = vm.theme;
-    if (vm.lines.len == 0) {
+    if (vm.linesView().len == 0) {
         label(.{ .label = .{
             .text = if (vm.hasChat()) "No messages yet — say what you want done." else "Press New chat and pick the folder this chat works in.",
             .size = t.type_scale.body,
@@ -233,13 +233,13 @@ fn transcriptChildren(scope: *Scope) void {
         }, .wrap = true });
         return;
     }
-    for (vm.lines, 0..) |_, index| {
+    for (vm.linesView(), 0..) |_, index| {
         scope.line = index;
         box(.{
             .id = .{ .indexed = .{ .prefix = "app.line", .index = @intCast(index) } },
             .direction = .column,
             .w = .grow,
-            .bg = line_bg(t, vm.lines[index].role),
+            .bg = line_bg(t, vm.linesView()[index].role),
             .radius = props.Radius.all(8),
             .pad = props.Pad.all(10),
             .gap = .{ .px = 4 },
@@ -259,7 +259,7 @@ fn line_bg(t: theme_mod.Theme, role: view_model.Role) glinlandui.Color {
 fn lineChildren(scope: *Scope) void {
     const vm = scope.vm;
     const t = vm.theme;
-    const line = vm.lines[scope.line];
+    const line = vm.linesView()[scope.line];
     label(.{ .label = .{ .text = roleName(line.role), .size = t.type_scale.caption, .color = t.colors.text_dim } });
     label(.{
         .label = .{ .text = line.text, .size = t.type_scale.body, .color = if (line.role == .tool) t.colors.text_dim else t.colors.text },

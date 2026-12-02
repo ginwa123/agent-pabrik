@@ -2,6 +2,7 @@
 const std = @import("std");
 const glinlandui = @import("glinlandui");
 const api = @import("api.zig");
+const sse = @import("sse.zig");
 const view_model = @import("view_model.zig");
 const view = @import("view.zig");
 
@@ -12,6 +13,8 @@ pub const Options = struct {
     transport: ?api.Transport = null,
     /// A test installs its own folder answer, so the suite never opens a dialog.
     dialogs: view_model.Dialogs = .{},
+    /// A test installs its own event stream, so the suite never opens a socket.
+    source: sse.Source = .{},
 };
 
 /// Heap-allocated on purpose: the client's address travels inside the transport, so the App must not move.
@@ -28,11 +31,15 @@ pub const App = struct {
         self.* = .{ .gpa = gpa, .io = io };
 
         var transport = options.transport;
+        var source = options.source;
         if (transport == null) {
             self.client = api.Client.init(gpa, options.base_url);
-            if (self.client) |*client| transport = client.transport();
+            if (self.client) |*client| {
+                transport = client.transport();
+                source = .{ .ctx = client, .open_fn = sse.openReal };
+            }
         }
-        self.vm = try view_model.ViewModel.init(gpa, io, transport.?, options.dialogs);
+        self.vm = try view_model.ViewModel.init(gpa, io, transport.?, options.dialogs, source);
         return self;
     }
 

@@ -4,6 +4,7 @@ const glinlandui = @import("glinlandui");
 const input = glinlandui.components.input;
 const api = @import("api.zig");
 const job = @import("job.zig");
+const sse = @import("sse.zig");
 const wire = @import("wire.zig");
 
 pub const max_chats = 64;
@@ -12,7 +13,6 @@ pub const max_draft = 1024;
 pub const max_notice = 240;
 pub const max_id = 64;
 pub const max_cwd = 1024;
-pub const poll_interval_ms: i64 = 300;
 /// A tool report is a transcript, not a screen: the card shows its head, not all 16 KiB of it.
 pub const max_tool_chars = 900;
 
@@ -84,7 +84,8 @@ pub const ViewModel = struct {
 
     // The conversation is rebuilt the same way, and its strings outlive a single frame.
     lines_arena: std.heap.ArenaAllocator,
-    lines: []Line = &.{},
+    /// The transcript as it grows: the initial read fills it, the event stream appends to it.
+    lines: std.ArrayList(Line) = .empty,
     showing_title: []const u8 = "",
     showing_cwd: []const u8 = "",
 
@@ -109,10 +110,12 @@ pub const ViewModel = struct {
     picked_len: usize = 0,
 
     work: ?*job.Job = null,
+    /// The live event stream for the open chat, read on its own thread and drained here.
+    live: ?*sse.Live = null,
+    source: sse.Source = .{},
     /// Frames still to ask the transcript to show its newest line: the layout of one frame is only known after it.
     scroll_frames: u8 = 0,
     running: bool = false,
-    poll_at_ms: i64 = 0,
     started: bool = false,
 
     /// A row's click context: a callback runs AFTER the frame that declared it, so the context is owned here.
@@ -123,13 +126,14 @@ pub const ViewModel = struct {
         index: usize,
     };
 
-    pub fn init(gpa: std.mem.Allocator, io: std.Io, transport: api.Transport, dialogs: Dialogs) !*ViewModel {
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, transport: api.Transport, dialogs: Dialogs, source: sse.Source) !*ViewModel {
         const self = try gpa.create(ViewModel);
         self.* = .{
             .gpa = gpa,
             .io = io,
             .transport = transport,
             .dialogs = dialogs,
+            .source = source,
             .chats_arena = std.heap.ArenaAllocator.init(gpa),
             .lines_arena = std.heap.ArenaAllocator.init(gpa),
         };
@@ -137,6 +141,7 @@ pub const ViewModel = struct {
     }
 
     pub fn deinit(self: *ViewModel) void {
+        self.closeStream();
         if (self.work) |pending| pending.destroy(self.gpa);
         self.work = null;
         self.chats_arena.deinit();
@@ -174,6 +179,10 @@ pub const ViewModel = struct {
     }
 
     // ---- what the view reads -------------------------------------------------------------------
+
+    pub fn linesView(self: *const ViewModel) []const Line {
+        return self.lines.items;
+    }
 
     pub fn draftText(self: *const ViewModel) []const u8 {
         return self.draft[0..self.draft_len];
@@ -277,7 +286,6 @@ pub const ViewModel = struct {
         self.selected = index;
         self.remember(self.chats[index].id);
         self.running = false;
-        self.poll_at_ms = 0;
         self.resetLines();
         self.openSession(self.chats[index].id);
     }
@@ -300,11 +308,6 @@ pub const ViewModel = struct {
         pending.destroy(self.gpa);
         self.status = .failed;
         self.say("out of memory building the request", .{});
-    }
-
-    /// Milliseconds on the wall clock, which is what the poll cadence is measured against.
-    pub fn nowMs(self: *const ViewModel) i64 {
-        return wallMs(self.io);
     }
 
     fn refreshList(self: *ViewModel) void {
@@ -344,10 +347,11 @@ pub const ViewModel = struct {
 
     // ---- the frame ----------------------------------------------------------------------------
 
-    /// Called once per frame: collect a finished call, keep the poll going, and ask for the next frame.
+    /// Called once per frame: collect a finished call, drain the event stream, and ask for the next frame.
     pub fn tick(self: *ViewModel) void {
         if (!self.started) return;
         self.collect();
+        self.drain();
         if (self.work == null and self.pendingOpen().len > 0) {
             const wanted = self.pendingOpen();
             var buffer: [max_id:0]u8 = [_:0]u8{0} ** max_id;
@@ -356,22 +360,81 @@ pub const ViewModel = struct {
             self.open_pending_len = 0;
             self.startShow(buffer[0..wanted.len]);
         }
-        if (self.running and self.nowMs() >= self.poll_at_ms and self.work == null) self.pollTranscript();
         const waiting = self.busy();
         self.pump.set(waiting);
         if (waiting) glinlandui.frame.requestFrame();
     }
 
-    fn pollTranscript(self: *ViewModel) void {
-        if (self.wantedId().len == 0) return;
-        const pending = self.beginJob(.show) orelse return;
-        const path = std.fmt.allocPrint(pending.arena(), "/api/sessions/{s}", .{self.wantedId()}) catch {
-            _ = self.abandon(pending);
+    /// Watch the open chat: the backend pushes every turn, tool call and run end as they happen.
+    fn watch(self: *ViewModel, id: []const u8) void {
+        self.closeStream();
+        const path = std.fmt.allocPrint(self.gpa, "/api/sessions/{s}/events", .{id}) catch return;
+        defer self.gpa.free(path);
+        self.live = sse.Live.open(self.gpa, self.io, self.source, path) catch {
+            self.say("the event stream could not be opened — select the chat again", .{});
             return;
         };
-        pending.request = .{ .path = path };
-        pending.start(self.transport);
-        self.poll_at_ms = self.nowMs() + poll_interval_ms;
+    }
+
+    fn drain(self: *ViewModel) void {
+        const live = self.live orelse return;
+        var guard: usize = 0;
+        while (live.next()) |event| {
+            guard += 1;
+            if (guard > 64) break;
+            self.applyEvent(event);
+        }
+    }
+
+    fn applyEvent(self: *ViewModel, event: sse.Event) void {
+        switch (event.kind) {
+            .ready => self.status = if (self.running) .running else .idle,
+            .message => self.pushEventLine(event),
+            .run_started => {
+                self.running = true;
+                self.status = .running;
+                self.say("the agent is working…", .{});
+            },
+            .run_finished => {
+                self.running = false;
+                const finished = std.mem.eql(u8, event.statusText(), "finished");
+                self.status = if (finished) .idle else .failed;
+                if (!finished) self.say("the run ended: {s}", .{event.statusText()});
+                self.refreshList();
+            },
+            .failed => {
+                self.status = .failed;
+                self.say("{s}", .{event.textText()});
+            },
+            .other => {},
+        }
+    }
+
+    fn pushEventLine(self: *ViewModel, event: sse.Event) void {
+        const arena = self.lines_arena.allocator();
+        if (event.has_calls) {
+            if (event.textText().len > 0) {
+                const said = arena.dupe(u8, event.textText()) catch return;
+                self.pushLine(.assistant, said);
+            }
+            const text = std.fmt.allocPrint(arena, "{s} {s}", .{ event.toolText(), event.argsText() }) catch return;
+            self.pushLine(.tool, text);
+            return;
+        }
+        const role = std.meta.stringToEnum(Role, event.roleText()) orelse .tool;
+        if (role == .tool) {
+            const output = wire.toolOutput(arena, event.textText());
+            self.pushLine(.tool, output[0..@min(output.len, max_tool_chars)]);
+            return;
+        }
+        const text = arena.dupe(u8, event.textText()) catch return;
+        self.pushLine(role, text);
+    }
+
+    fn pushLine(self: *ViewModel, role: Role, text: []const u8) void {
+        if (self.lines.items.len >= max_lines) _ = self.lines.orderedRemove(0);
+        self.lines.append(self.lines_arena.allocator(), .{ .role = role, .text = text }) catch return;
+        self.scroll_frames = 2;
     }
 
     fn collect(self: *ViewModel) void {
@@ -393,7 +456,6 @@ pub const ViewModel = struct {
             .send => if (answer.status == 202) {
                 self.running = true;
                 self.status = .running;
-                self.poll_at_ms = self.nowMs() + poll_interval_ms;
                 self.say("the agent is working…", .{});
             } else self.refuse(answer),
             .none => {},
@@ -474,31 +536,28 @@ pub const ViewModel = struct {
             return;
         }
 
-        const count = @min(read.messages.len, max_lines);
-        const first = read.messages.len - count;
-        var lines: std.ArrayList(Line) = .empty;
-        for (read.messages[first..]) |message| {
-            self.appendMessage(&lines, arena, message);
-        }
-
-        self.resetLines();
+        // The backlog replaces the transcript; the stream opened below appends whatever happens next.
+        self.closeStream();
         self.lines_arena.deinit();
         self.lines_arena = fresh;
-        const grew = lines.items.len != self.lines.len;
-        self.lines = lines.toOwnedSlice(arena) catch &.{};
-        if (grew) self.scroll_frames = 2;
+        self.lines = .empty;
+        const count = @min(read.messages.len, max_lines);
+        const first = read.messages.len - count;
+        for (read.messages[first..]) |message| self.appendMessage(message);
+
         self.showing_title = read.session.title;
         self.showing_cwd = read.session.cwd;
         if (read.session.id.len > 0) self.remember(read.session.id);
+        self.running = !endedTurn(read.messages);
         self.status = if (self.running) .running else .idle;
+        self.scroll_frames = 2;
+        self.watch(read.session.id);
         if (!self.running) self.say("{s}{s}{d} message{s}", .{
             if (self.showing_title.len > 0) self.showing_title else "chat",
             if (self.showing_cwd.len > 0) " · " else "",
             read.messages.len,
             if (read.messages.len == 1) "" else "s",
         });
-        self.running = !endedTurn(read.messages);
-        if (!self.running) self.refreshList();
     }
 
     fn readCreated(self: *ViewModel, body: []const u8) void {
@@ -520,24 +579,24 @@ pub const ViewModel = struct {
         self.refreshList();
     }
 
-    fn appendMessage(self: *ViewModel, lines: *std.ArrayList(Line), arena: std.mem.Allocator, message: wire.Message) void {
-        _ = self;
+    fn appendMessage(self: *ViewModel, message: wire.Message) void {
+        const arena = self.lines_arena.allocator();
         const role = std.meta.stringToEnum(Role, message.role) orelse .tool;
         if (role == .tool) {
             const output = wire.toolOutput(arena, message.content);
-            const head = output[0..@min(output.len, max_tool_chars)];
-            lines.append(arena, .{ .role = .tool, .text = head }) catch {};
+            self.pushLine(.tool, output[0..@min(output.len, max_tool_chars)]);
             return;
         }
         if (role == .assistant and message.tool_calls.len > 0) {
+            if (message.content.len > 0) self.pushLine(.assistant, message.content);
             for (message.tool_calls) |call| {
                 const text = std.fmt.allocPrint(arena, "{s} {s}", .{ call.name, call.arguments }) catch continue;
-                lines.append(arena, .{ .role = .tool, .text = text }) catch {};
+                self.pushLine(.tool, text);
             }
-            if (message.content.len == 0) return;
+            return;
         }
         if (message.content.len == 0) return;
-        lines.append(arena, .{ .role = role, .text = message.content }) catch {};
+        self.pushLine(role, message.content);
     }
 
     // ---- small pieces -------------------------------------------------------------------------
@@ -573,9 +632,17 @@ pub const ViewModel = struct {
     }
 
     fn resetLines(self: *ViewModel) void {
-        self.lines = &.{};
+        self.closeStream();
+        self.lines = .empty;
+        self.lines_arena.deinit();
+        self.lines_arena = std.heap.ArenaAllocator.init(self.gpa);
         self.showing_title = "";
         self.showing_cwd = "";
+    }
+
+    fn closeStream(self: *ViewModel) void {
+        if (self.live) |live| live.close();
+        self.live = null;
     }
 };
 
@@ -630,7 +697,7 @@ test "a caption says how long ago a chat was touched" {
 }
 
 test "a draft is kept in the model, truncated at the field's own ceiling" {
-    var vm = try ViewModel.init(std.testing.allocator, std.testing.io, .{ .send_fn = api.sendOffline }, .{});
+    var vm = try ViewModel.init(std.testing.allocator, std.testing.io, .{ .send_fn = api.sendOffline }, .{}, .{});
     defer vm.deinit();
 
     vm.setDraft("run the tests");
@@ -642,7 +709,7 @@ test "a draft is kept in the model, truncated at the field's own ceiling" {
 }
 
 test "a chat cannot send before it has a session, and a blank draft is refused" {
-    var vm = try ViewModel.init(std.testing.allocator, std.testing.io, .{ .send_fn = api.sendOffline }, .{});
+    var vm = try ViewModel.init(std.testing.allocator, std.testing.io, .{ .send_fn = api.sendOffline }, .{}, .{});
     defer vm.deinit();
 
     try std.testing.expect(!vm.send("hello"));
@@ -652,7 +719,7 @@ test "a chat cannot send before it has a session, and a blank draft is refused" 
 }
 
 test "a chat is remembered across a sidebar refresh by its id" {
-    var vm = try ViewModel.init(std.testing.allocator, std.testing.io, .{ .send_fn = api.sendOffline }, .{});
+    var vm = try ViewModel.init(std.testing.allocator, std.testing.io, .{ .send_fn = api.sendOffline }, .{}, .{});
     defer vm.deinit();
 
     vm.remember("s_42");

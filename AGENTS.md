@@ -37,6 +37,7 @@ sibling repos. Treat the gates above as the real ones and check the style rules 
 src/di?                  none: an app this size wires its three dependencies in app.zig
 src/api.zig              Transport / Client / Result — the one seam a test replaces
 src/job.zig              Kind + Job: one request on the Io pool, one `finished` flag, one arena
+src/sse.zig              the SSE reader thread, the frame parser, and the queue the frame drains
 src/wire.zig             Session / Message / Transcript / Listing, plus `folderName` and `toolOutput`
 src/view_model.zig       chats + lines + draft + notice + selection + poll cadence
 src/view.zig             sidebar, transcript, composer; ids `app.newchat`, `app.chat.N`, `app.send`
@@ -57,8 +58,15 @@ src/e2e_test.zig         the acceptance path against a stateful stub backend
   arena for the same reason — refreshing one must not free the other's strings.
 - **A click's context must outlive the frame.** `row_ctxs` lives in the ViewModel and is re-pointed each
   frame; a stack-allocated context would be gone by the time the click runs.
-- **Polling needs frames.** `frame.requestFrame()` plus the window's `setAnimating` are what make a
-  timer-driven change visible; without them the loop idles and the transcript never updates.
+- **The stream needs frames.** `frame.requestFrame()` plus the window's `setAnimating` are what make a
+  pushed event visible; without them the loop idles and the transcript never updates even though the
+  bytes arrived. `tick()` drains the queue before it declares, so one frame is one batch of events.
+- **An SSE connection outlives the frame, so it owns its own thread.** `sse.Live` reads on a thread,
+  copies each event into fixed-size slots under a mutex, and `close()` sets the stop flag *and* calls
+  `cancel()` — a reader parked in `next()` only comes back when the socket is cancelled.
+- **The stream and the backlog must render a turn identically.** `pushEventLine` (one live message) and
+  `appendMessage` (the GET backlog) both emit the agent's text first, then one card per tool call; if they
+  drift, the transcript rewrites itself the moment the chat is reopened.
 - **`Tool.arguments` is a JSON string inside a JSON string.** The wire decoder uses
   `.allocate = .alloc_always`, without which the strings alias the response body and are freed with it.
 - **`cwd` is nullable in SQLite on purpose.** ruangsql binds an empty argument as NULL, so a `NOT NULL`

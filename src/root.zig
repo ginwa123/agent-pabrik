@@ -3,6 +3,7 @@ pub const app = @import("app.zig");
 pub const api = @import("api.zig");
 pub const job = @import("job.zig");
 pub const smoke = @import("smoke.zig");
+pub const sse = @import("sse.zig");
 pub const wire = @import("wire.zig");
 pub const view = @import("view.zig");
 pub const view_model = @import("view_model.zig");
@@ -14,6 +15,7 @@ comptime {
     _ = @import("api.zig");
     _ = @import("job.zig");
     _ = @import("smoke.zig");
+    _ = @import("sse.zig");
     _ = @import("view_model.zig");
     _ = @import("view.zig");
     _ = @import("app.zig");

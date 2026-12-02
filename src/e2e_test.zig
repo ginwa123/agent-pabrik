@@ -1,4 +1,5 @@
-// End-to-end: the REAL App, driven headlessly against a stub backend, asserted on the frame it produced.
+// End-to-end: the REAL App, driven headlessly, asserted on the frame it produced.
+// The backend is a stub: REST answers from memory, and the event stream is a script, not a socket.
 const std = @import("std");
 const glinlandui = @import("glinlandui");
 const ui = @import("agent_pabrik_ui");
@@ -6,12 +7,13 @@ const ui = @import("agent_pabrik_ui");
 const App = ui.app.App;
 const Driver = glinlandui.testing.Driver;
 const api = ui.api;
+const sse = ui.sse;
 
 // evdev Enter, the code the field's submit gesture answers.
 const key_enter: u32 = 28;
 const picked_folder = "/tmp/demo-project";
 
-/// A backend that answers from memory: one session, and a run whose transcript grows over four reads.
+/// A backend that answers from memory: one session, and a stream that plays a whole run.
 const Stub = struct {
     id: []const u8 = "s_1",
     title: [64]u8 = [_]u8{0} ** 64,
@@ -21,8 +23,16 @@ const Stub = struct {
     prompt: [256]u8 = [_]u8{0} ** 256,
     prompt_len: usize = 0,
     created: usize = 0,
-    reads: usize = 0,
     posts: usize = 0,
+    opens: usize = 0,
+    io: std.Io = std.testing.io,
+    armed: bool = false,
+    finished: bool = false,
+    stopped: bool = false,
+    index: usize = 0,
+    script_len: usize = 0,
+    waited: usize = 0,
+    events: [8]sse.Event = undefined,
 
     fn send(ctx: ?*anyopaque, arena: std.mem.Allocator, request: api.Request) api.Result {
         const self: *Stub = @ptrCast(@alignCast(ctx.?));
@@ -54,7 +64,7 @@ const Stub = struct {
         const body = std.fmt.allocPrint(
             arena,
             "{{\"sessions\":[{{\"id\":\"{s}\",\"title\":\"{s}\",\"cwd\":\"{s}\",\"created_at\":1,\"updated_at\":{d},\"message_count\":{d}}}]}}",
-            .{ self.id, self.titleText(), self.cwdText(), wallNow(), self.reads },
+            .{ self.id, self.titleText(), self.cwdText(), wallNow(), self.index },
         ) catch return .{ .status = 500 };
         return .{ .status = 200, .body = body };
     }
@@ -77,7 +87,6 @@ const Stub = struct {
             return .{ .status = 400 };
         self.prompt_len = @min(asked.content.len, self.prompt.len);
         @memcpy(self.prompt[0..self.prompt_len], asked.content[0..self.prompt_len]);
-        self.reads = 0;
         self.posts += 1;
         return .{ .status = 202, .body = "{\"status\":\"running\"}" };
     }
@@ -85,47 +94,83 @@ const Stub = struct {
     fn sessionJson(self: *Stub, arena: std.mem.Allocator) []const u8 {
         return std.fmt.allocPrint(
             arena,
-            "{{\"id\":\"{s}\",\"title\":\"{s}\",\"model\":\"gpt-4o-mini\",\"provider\":\"scripted\",\"cwd\":\"{s}\",\"created_at\":1,\"updated_at\":{d},\"message_count\":{d}}}",
-            .{ self.id, self.titleText(), self.cwdText(), wallNow(), self.reads },
+            "{{\"id\":\"{s}\",\"title\":\"{s}\",\"model\":\"gpt-4o-mini\",\"provider\":\"scripted\",\"cwd\":\"{s}\",\"created_at\":1,\"updated_at\":{d},\"message_count\":0}}",
+            .{ self.id, self.titleText(), self.cwdText(), wallNow() },
         ) catch "";
     }
 
-    /// The run as it arrives: the prompt, then the tool call, then its output, then the answer.
+    /// The backlog: empty, because everything this test sees arrives on the stream.
     fn show(self: *Stub, arena: std.mem.Allocator) api.Result {
-        self.reads += 1;
-        var body: std.Io.Writer.Allocating = .init(arena);
-        const writer = &body.writer;
-        write(writer, "{\"session\":") catch return .{ .status = 500 };
-        write(writer, self.sessionJson(arena)) catch return .{ .status = 500 };
-        write(writer, ",\"messages\":[{\"role\":\"user\",\"content\":\"") catch return .{ .status = 500 };
-        write(writer, self.promptText()) catch return .{ .status = 500 };
-        write(writer, "\",\"tool_calls\":[]}") catch return .{ .status = 500 };
-        if (self.reads >= 2) {
-            write(writer, ",{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"name\":\"command\",\"arguments\":\"{\\\"command\\\":\\\"") catch return .{ .status = 500 };
-            write(writer, self.promptText()) catch return .{ .status = 500 };
-            write(writer, "\\\"}\"}]}") catch return .{ .status = 500 };
-        }
-        if (self.reads >= 3) {
-            write(writer, ",{\"role\":\"tool\",\"content\":\"") catch return .{ .status = 500 };
-            write(writer, wire_report) catch return .{ .status = 500 };
-            write(writer, "\",\"tool_call_id\":\"c1\",\"tool_calls\":[]}") catch return .{ .status = 500 };
-        }
-        if (self.reads >= 4) {
-            write(writer, ",{\"role\":\"assistant\",\"content\":\"done: ") catch return .{ .status = 500 };
-            write(writer, self.promptText()) catch return .{ .status = 500 };
-            write(writer, "\",\"tool_calls\":[]}") catch return .{ .status = 500 };
-        }
-        write(writer, "]}") catch return .{ .status = 500 };
-        return .{ .status = 200, .body = body.written() };
+        const body = std.fmt.allocPrint(arena, "{{\"session\":{s},\"messages\":[]}}", .{self.sessionJson(arena)}) catch
+            return .{ .status = 500 };
+        return .{ .status = 200, .body = body };
     }
 
-    fn write(writer: *std.Io.Writer, text: []const u8) !void {
-        try writer.writeAll(text);
+    /// The stream an open chat is watching. It stays quiet until a prompt is posted, then plays the run —
+    /// exactly what the backend does, and the reason the window does not need a poll timer.
+    fn nextEvent(self: *Stub) ?sse.Event {
+        if (self.finished or self.stopped) return null;
+        while (self.posts == 0) {
+            if (self.stopped) return null;
+            self.waited += 1;
+            if (self.waited > 5_000) {
+                self.finished = true;
+                return null;
+            }
+            std.Io.sleep(self.io, .fromMilliseconds(1), .awake) catch {};
+        }
+        if (!self.armed) {
+            self.buildScript();
+            self.armed = true;
+            return self.events[0];
+        }
+        self.index += 1;
+        if (self.index >= self.script_len) {
+            self.finished = true;
+            return null;
+        }
+        return self.events[self.index];
+    }
+
+    /// The run as the backend pushes it: ready, the user's turn, the call, its output, the answer, the end.
+    fn buildScript(self: *Stub) void {
+        var count: usize = 0;
+        self.events[count] = .{ .kind = .ready };
+        count += 1;
+        self.events[count] = eventOf(.message, "user", self.promptText());
+        count += 1;
+        var call = eventOf(.message, "assistant", "Running it.");
+        call.has_calls = true;
+        call.tool_len = copyText(call.tool[0..], "command");
+        call.args_len = copyText(call.args[0..], "{\"command\":\"pwd\"}");
+        self.events[count] = call;
+        count += 1;
+        self.events[count] = eventOf(.message, "tool", wire_report);
+        count += 1;
+        self.events[count] = eventOf(.message, "assistant", "done: pwd");
+        count += 1;
+        self.events[count] = .{ .kind = .run_finished };
+        self.events[count].status_len = copyText(&self.events[count].status, "finished");
+        count += 1;
+        self.script_len = count;
     }
 };
 
-/// What the backend's `command` tool answers with, as JSON inside a JSON string.
-const wire_report = "{\\\"ok\\\":true,\\\"exit_code\\\":0,\\\"output\\\":\\\"$ pwd\\\\n/tmp/demo-project\\\\n[exit 0]\\\\n\\\"}";
+/// What the backend's `command` tool answers with: the plain report the tool message carries.
+const wire_report = "{\"ok\":true,\"exit_code\":0,\"output\":\"$ pwd\\n/tmp/demo-project\\n[exit 0]\\n\"}";
+
+fn eventOf(kind: sse.Kind, role: []const u8, text: []const u8) sse.Event {
+    var event: sse.Event = .{ .kind = kind };
+    event.role_len = copyText(event.role[0..], role);
+    event.text_len = copyText(event.text[0..], text);
+    return event;
+}
+
+fn copyText(dst: []u8, text: []const u8) usize {
+    const take = @min(text.len, dst.len);
+    @memcpy(dst[0..take], text[0..take]);
+    return take;
+}
 
 fn wallNow() i64 {
     return ui.view_model.wallMs(std.testing.io);
@@ -145,6 +190,7 @@ fn boot(stub: *Stub) !Booted {
     const app = try App.init(std.heap.page_allocator, std.testing.io, .{
         .transport = .{ .ctx = stub, .send_fn = Stub.send },
         .dialogs = .{ .ctx = stub, .pick_fn = pickFixed },
+        .source = .{ .ctx = stub, .open_fn = openStub },
     });
     app.start();
     // page_allocator, not testing.allocator: the Clay arena is intentionally leaked for the process's life.
@@ -152,6 +198,22 @@ fn boot(stub: *Stub) !Booted {
     driver.host.theme = app.theme;
     try driver.start(.{ .width = 1080, .height = 760 });
     return .{ .app = app, .driver = driver };
+}
+
+fn openStub(ctx: ?*anyopaque, _: std.mem.Allocator, _: std.Io, _: []const u8) ?sse.Reader {
+    const stub: *Stub = @ptrCast(@alignCast(ctx.?));
+    stub.opens += 1;
+    return .{ .ptr = stub, .next_fn = stubNext, .close_fn = stubClose };
+}
+
+fn stubNext(ptr: *anyopaque) ?sse.Event {
+    const stub: *Stub = @ptrCast(@alignCast(ptr));
+    return stub.nextEvent();
+}
+
+fn stubClose(ptr: *anyopaque) void {
+    const stub: *Stub = @ptrCast(@alignCast(ptr));
+    stub.stopped = true;
 }
 
 /// Run frames until no call is in flight, the way the window's pump does.
@@ -197,7 +259,7 @@ test "new chat picks a folder, lists the chat, and opens it" {
     try std.testing.expectEqualStrings(picked_folder, booted.app.vm.showing_cwd);
 }
 
-test "typing a prompt and pressing Enter runs the agent, and the transcript arrives by polling" {
+test "typing a prompt and pressing Enter runs the agent, and the stream fills the transcript" {
     var stub = Stub{};
     var booted = try boot(&stub);
     defer booted.driver.deinit();
@@ -214,16 +276,17 @@ test "typing a prompt and pressing Enter runs the agent, and the transcript arri
 
     try std.testing.expectEqual(@as(usize, 1), stub.posts);
     try std.testing.expectEqualStrings("pwd", stub.promptText());
-    // The poll saw the tool call, the tool's output and the answer, and stopped when the turn ended.
-    try std.testing.expect(stub.reads >= 4);
-    try std.testing.expectEqual(@as(usize, 4), booted.app.vm.lines.len);
-    try std.testing.expectEqual(ui.view_model.Role.user, booted.app.vm.lines[0].role);
-    try std.testing.expectEqual(ui.view_model.Role.tool, booted.app.vm.lines[2].role);
-    try std.testing.expect(std.mem.indexOf(u8, booted.app.vm.lines[2].text, "[exit 0]") != null);
+    // The window opened the chat's event stream exactly once, and every line came from it.
+    try std.testing.expectEqual(@as(usize, 1), stub.opens);
+    try std.testing.expectEqual(@as(usize, 5), booted.app.vm.linesView().len);
+    try std.testing.expectEqual(ui.view_model.Role.user, booted.app.vm.linesView()[0].role);
+    try std.testing.expectEqual(ui.view_model.Role.assistant, booted.app.vm.linesView()[1].role);
+    try std.testing.expectEqual(ui.view_model.Role.tool, booted.app.vm.linesView()[2].role);
+    try std.testing.expect(std.mem.indexOf(u8, booted.app.vm.linesView()[3].text, "[exit 0]") != null);
 
     try std.testing.expect(booted.driver.hasText("done: pwd"));
     try std.testing.expect(booted.driver.hasText("tool"));
-    // The turn ended, so the field is usable again and the draft was taken.
+    // The run ended, so the field is usable again and the draft was taken.
     try std.testing.expect(!booted.app.vm.busy());
     try std.testing.expectEqualStrings("", booted.app.vm.draftText());
 }

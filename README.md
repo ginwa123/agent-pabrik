@@ -17,8 +17,9 @@ a **sidebar** of recent chats with a **New chat** button, and a **main pane** th
   the one you pick. The selected row is the one in the header.
 - **The conversation** is the backend's transcript: your turns, the agent's turns, and each tool call with
   its output, drawn as cards. The pane follows the newest card, so a fresh turn is never below the fold.
-- **Send** (or Enter) posts `POST /api/sessions/:id/messages` and then polls `GET /api/sessions/:id` every
-  300 ms while the run is in flight, so the tool call, its output and the answer appear as they land.
+- **Send** (or Enter) posts `POST /api/sessions/:id/messages`, and the window watches
+  `GET /api/sessions/:id/events` — the backend's **SSE** stream. Every turn, tool call and run end is pushed
+  as it happens, on a thread of its own, so there is no poll timer and nothing to wait for.
 - A backend that is not running is reported in one sentence, and the window stays usable.
 
 ## Quick start
@@ -69,9 +70,10 @@ zig build test                   # unit suite + headless E2E (the real App, driv
 zig build zginlint:check         # the house style rules
 ```
 
-The E2E suite boots the real `App` with a stub transport and a stub folder picker, then clicks
-`app.newchat`, types into the field, presses Enter, and asserts on the **frames the window produced** —
-`hasText("done: pwd")`, the tool card's output, and the fact that the turn ended.
+The E2E suite boots the real `App` with a stub transport, a stub folder picker and a **scripted event
+stream**, then clicks `app.newchat`, types into the field, presses Enter, and asserts on the **frames the
+window produced** — `hasText("done: pwd")`, the tool card's output, and the fact that the turn ended. The
+script only starts once the prompt is posted, which is what a backend does and what a poll timer would hide.
 
 > Note: the pinned `zglint` build used here reports `0 finding(s) in 0 file(s)` — it walks no files at all,
 > on this repo and on its sibling repos alike. The house rules are therefore also checked mechanically in
@@ -85,6 +87,7 @@ src/app.zig           the Activity: owns the client and the ViewModel, declares 
 src/view_model.zig    the only place state is written; every public fn is an intent
 src/view.zig          pure declaration: sidebar, transcript, composer
 src/api.zig           the REST surface behind one injectable transport (kabelweb, or a stub)
+src/sse.zig           the event stream: one SSE connection per chat, read on its own thread, parsed per frame
 src/job.zig           one call off the frame loop (`std.Io.concurrent`), collected when it lands
 src/wire.zig          the backend's JSON read into owned values
 src/smoke.zig         the no-window round trip CI runs
