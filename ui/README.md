@@ -45,13 +45,13 @@ a **sidebar** of recent chats with a **New chat** button, and a **main pane** th
 ## Quick start
 
 ```sh
-# 1. the backend, in one terminal (scripted = offline; the prompt IS the shell command)
-cd ../agent-pabrik && zig build
+# 1. the server, in one terminal (scripted = offline; the prompt IS the shell command)
+zig build
 ./zig-out/bin/agent-pabrik serve --port 8791 --provider scripted
 
-# 2. the window
-cd ../agent-pabrik-ui
-zig build run                      # New chat → pick a folder → type `pwd` → Enter
+# 2. the window, in another
+zig build ui
+./zig-out/bin/agent-pabrik-ui      # or `zig build run:ui`; then New chat → pick a folder → `pwd` → Enter
 ```
 
 With a real model, point the backend at any `/chat/completions` endpoint:
@@ -84,10 +84,13 @@ what CI runs against a freshly built backend, and it is how you check a machine 
 
 ## The gates
 
+Run from the repository root:
+
 ```sh
-zig build                        # the app
-zig build test                   # unit suite + headless E2E (the real App, driven by frames)
-zig build zginlint:check         # the house style rules
+zig build                        # the server (the window is `zig build ui`)
+zig build test:ui                # this window: unit suite + headless E2E (the real App, driven by frames)
+zig build test                   # both suites, server and window
+zig build zginlint:check         # the house style rules, over src + ui + build.zig
 ```
 
 The E2E suite boots the real `App` with a stub transport, a stub folder picker and a **scripted event
@@ -96,23 +99,24 @@ window produced** — `hasText("done: pwd")`, the tool card's output, and the fa
 script only starts once the prompt is posted, which is what a backend does and what a poll timer would hide.
 
 > Note: `zginlint` prints `N finding(s) in M file(s)`, where M is the files it actually **read** — so
-> `0 finding(s) in 13 file(s)` is a clean tree, and the gate really does walk `src`. (It used to count only
-> the files that had a finding, so a clean run printed `0 in 0`, which read like it had linted nothing.)
+> `0 finding(s) in 38 file(s)` is a clean repo, `src` and `ui` together. (It used to count only the files that
+> had a finding, so a clean run printed `0 in 0`, which read like it had linted nothing.)
 
 ## Layout
 
 ```
-src/main.zig          the entry point: window, Host, `--base-url`, `--smoke`
-src/app.zig           the Activity: owns the client and the ViewModel, declares `content`
-src/view_model.zig    the only place state is written; every public fn is an intent
-src/view.zig          pure declaration: sidebar, transcript, composer
-src/api.zig           the REST surface behind one injectable transport (kabelweb, or a stub)
-src/sse.zig           the event stream: one SSE connection per chat, read on its own thread, parsed per frame
-src/job.zig           one call off the frame loop (`std.Io.concurrent`), collected when it lands
-src/wire.zig          the backend's JSON read into owned values
-src/smoke.zig         the no-window round trip CI runs
-src/e2e_test.zig      the acceptance path, headless
-src/font.zig          the embedded face (Source Sans 3), installed before the first frame
+ui/src/main.zig          the entry point: window, Host, `--base-url`, `--smoke`
+ui/src/app.zig           the Activity: owns the client and the ViewModel, declares `content`
+ui/src/view_model.zig    the only place state is written; every public fn is an intent
+ui/src/view.zig          pure declaration: sidebar, transcript, composer, settings pane
+ui/src/api.zig           the REST surface behind one injectable transport (kabelweb, or a stub)
+ui/src/sse.zig           the event stream: one SSE connection per chat, read on its own thread
+ui/src/job.zig           one call off the frame loop (`std.Io.concurrent`), collected when it lands
+ui/src/wire.zig          the server's JSON read into owned values
+ui/src/smoke.zig         the no-window round trip CI runs
+ui/src/e2e_test.zig      the acceptance path, headless
+ui/src/font.zig          the embedded face (Source Sans 3), installed before the first frame
+build.zig                both apps: the server is the default build, `zig build ui` adds this one
 ```
 
 ## License

@@ -1,11 +1,14 @@
 # agent-pabrik
 
-**A minimalist AI coding agent backend in Zig.** One process runs an agent loop — prompt → model → tool call →
-result → answer — and serves that loop three ways: REST, SSE, and MCP. Sessions live in SQLite. There is exactly
-**one tool**: `command`, which runs a shell command and returns what it printed.
+**A minimalist AI coding agent in Zig: one server, and a desktop window for it.** The server runs an agent loop —
+prompt → model → tool call → result → answer — and serves that loop three ways: REST, SSE, and MCP. Sessions live
+in SQLite. There is exactly **one tool**: `command`, which runs a shell command and returns what it printed.
+The window is a thin client over that REST + SSE surface: a sidebar of chats that each carry their own folder and
+model, and the conversation as cards.
 
 Built on [kabelweb](https://github.com/ginwa123/kabelweb) (HTTP + SSE + client), [ruangsql](https://github.com/ginwa123/ruangsql)
-(SQLite) and [zglint](https://github.com/ginwa123/zglint) (lint gate). Zig 0.16, no other dependencies.
+(SQLite) and [zglint](https://github.com/ginwa123/zglint) (lint gate); the window adds [glinlandui](https://github.com/ginwa123/glinlandui)
+(Cocoa/Metal, Wayland, Win32). Zig 0.16, nothing else.
 
 ```
                     ┌──────────────── agent-pabrik ────────────────┐
@@ -46,6 +49,33 @@ export OPENAI_API_KEY=sk-...
 {"session_id":"s_a588e5d800000000","status":"finished","steps":2,"tool_calls":1,
  "text":"The command finished.\n\n{...\"output\":\"$ echo hello from the agent\nhello from the agent\n[exit 0]\n\"}"}
 ```
+
+## The window
+
+The desktop app lives in [`ui/`](ui/) and talks to the server over the same REST + SSE surface. It is a separate
+binary, so a headless box never needs the GUI toolchain: `zig build` builds the server, `zig build ui` builds the
+window.
+
+```sh
+# 1. the server, in one terminal (scripted = offline; the prompt IS the shell command)
+zig build
+./zig-out/bin/agent-pabrik serve --port 8791 --provider scripted
+
+# 2. the window, in another
+zig build ui
+./zig-out/bin/agent-pabrik-ui        # New chat → pick a folder → type `pwd` → Enter
+```
+
+![the window: sidebar of chats, a transcript of you/agent/tool cards, the composer](ui/docs/screenshot.png)
+
+It keeps a **sidebar** of recent chats (each with its folder and model), a **conversation** of your turns, the
+agent's turns and each tool call, a **composer** that posts and then follows the session's SSE stream, and a
+**settings pane** that edits the live config either as a form or as one JSON document:
+
+![the settings pane: provider, model, endpoint, key, max steps, MCP and the tool list](ui/docs/settings.png)
+
+Details — the MVVM split, the stream ownership rules, the settings validation, the headless E2E suite — are in
+[`ui/README.md`](ui/README.md) and [`ui/AGENTS.md`](ui/AGENTS.md).
 
 ## HTTP API
 
@@ -172,11 +202,15 @@ agent-pabrik mcp
 ## Tests
 
 ```sh
-zig build test --summary all   # behaviour tests: the loop, the tool, the store, the service, the CLI, MCP
-zig build zginlint:check       # 0 findings, max one comment line per block
+zig build test --summary all   # both suites: the server's behaviour tests and the window's unit + E2E
+zig build test:backend         # the server alone — no window toolchain needed
+zig build test:ui              # the window alone
+zig build zginlint:check       # 0 findings over src, ui and build.zig, one comment line per block
 ```
 
-CI runs all three on **macOS, Windows and Linux**, plus a CLI + MCP stdio smoke test.
+CI runs three jobs: **server** on macOS, Windows and Linux (build, `test:backend`, lint, plus a CLI + MCP stdio
+smoke), **ui** on the same three (build, `test:ui`, lint), and **smoke**, which builds both binaries from this tree,
+serves the `scripted` provider, and runs the window's real REST round trip against it.
 
 ## License
 

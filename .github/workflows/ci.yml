@@ -1,20 +1,30 @@
+# One repo, two apps: the server in `src/` and the window in `ui/`.
+#
+# Every leg runs on a checkout of THIS tree, so "the window and the server at this commit" is a thing the
+# pipeline can actually test — the smoke job builds both binaries here instead of cloning a second repo.
+# `server` never touches the window's toolchain (`zig build` and `test:backend` are server-only); `ui`
+# installs the Cocoa/Wayland/Win32 stack and runs the window's unit + headless E2E suite.
 name: CI
 
 on:
   push:
+    branches: [main]
+    paths-ignore: ["docs/**", "**/*.md"]
   pull_request:
+    paths-ignore: ["docs/**", "**/*.md"]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: agent-pabrik-${{ github.ref }}
+  group: agent-pabrik-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  test:
-    name: ${{ matrix.os }}
+  # ---- the server: no window toolchain in sight ------------------------------------------------
+  server:
+    name: Server / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -117,13 +127,16 @@ jobs:
           cp "$RUNNER_TEMP"/sqlite/sqlite-amalgamation-*/sqlite3.c "$pkg/vendor/sqlite3/"
           cp "$RUNNER_TEMP"/sqlite/sqlite-amalgamation-*/sqlite3.h "$pkg/vendor/sqlite3/"
 
+      - name: Format
+        run: zig fmt --check build.zig src ui
+
       - name: Build
         run: zig build
 
-      - name: Test
-        run: zig build test --summary all
+      - name: Test the server
+        run: zig build test:backend --summary all
 
-      - name: Lint
+      - name: Lint both trees
         run: zig build zginlint:check
 
       - name: Smoke the CLI and MCP over stdio
@@ -136,3 +149,123 @@ jobs:
           test -s "$RUNNER_TEMP/tools.json"
           printf '{"jsonrpc":"2.0","id":1,"method":"initialize"}\n' | "$binary" mcp > "$RUNNER_TEMP/mcp.json"
           grep --quiet '"protocolVersion"' "$RUNNER_TEMP/mcp.json"
+
+  # ---- the window: the Cocoa/Wayland/Win32 stack, unit suite and headless E2E --------------------
+  ui:
+    name: UI / ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            label: Linux
+          - os: macos-15
+            label: macOS
+          - os: windows-2022
+            label: Windows
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: "0.16.0"
+
+      # The toolkit's Linux window stack: wayland-client/EGL/GLES3 plus the pango/cairo text path.
+      # Its build shells out to /usr/sbin/wayland-scanner, which is why the binary is symlinked there.
+      - name: Install the Linux native dependencies
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config fonts-dejavu-core \
+            libcairo2-dev libegl-dev libfontconfig1-dev libfreetype6-dev libfribidi-dev \
+            libglib2.0-dev libgles-dev libharfbuzz-dev libpango1.0-dev libpixman-1-dev \
+            libpng-dev libwayland-dev libvulkan-dev libcurl4-openssl-dev libssl-dev
+          scanner="$(command -v wayland-scanner)"
+          test -n "$scanner"
+          sudo ln -sf "$scanner" /usr/sbin/wayland-scanner
+          echo "C_INCLUDE_PATH=/usr/lib/$(gcc -print-multiarch)/glib-2.0/include" >> "$GITHUB_ENV"
+
+      - name: Install the macOS curl and openssl kegs
+        if: runner.os == 'macOS'
+        run: brew install curl openssl@3
+
+      - name: Install libcurl and OpenSSL (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:VCPKG_DEFAULT_HOST_TRIPLET = "x64-windows"
+          & C:\vcpkg\vcpkg.exe install --recurse curl:x64-windows openssl:x64-windows
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg install failed with exit code $LASTEXITCODE" }
+
+      - name: Check formatting
+        run: zig fmt --check build.zig src ui
+
+      - name: Build the window
+        run: zig build ui -Drequire-real-curl=true
+
+      - name: Test the window
+        run: zig build test:ui -Drequire-real-curl=true --summary all
+
+      - name: Lint both trees
+        run: zig build zginlint:check
+
+  # ---- the pair: the server from THIS tree, then the window's one real REST round trip -----------
+  smoke:
+    name: Smoke / real backend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: "0.16.0"
+
+      - name: Install the window's and the server's dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config fonts-dejavu-core \
+            libcairo2-dev libegl-dev libfontconfig1-dev libfreetype6-dev libfribidi-dev \
+            libglib2.0-dev libgles-dev libharfbuzz-dev libpango1.0-dev libpixman-1-dev \
+            libpng-dev libwayland-dev libvulkan-dev libcurl4-openssl-dev libssl-dev \
+            libsqlite3-dev sqlite3
+          scanner="$(command -v wayland-scanner)"
+          test -n "$scanner"
+          sudo ln -sf "$scanner" /usr/sbin/wayland-scanner
+          echo "C_INCLUDE_PATH=/usr/lib/$(gcc -print-multiarch)/glib-2.0/include" >> "$GITHUB_ENV"
+
+      - name: Build both binaries from this tree
+        run: |
+          set -euo pipefail
+          zig build
+          zig build ui -Drequire-real-curl=true
+
+      - name: Serve the backend, then run the window's real REST round trip
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/workspace"
+          ./zig-out/bin/agent-pabrik serve --port 8791 --data-dir "$RUNNER_TEMP/data" --provider scripted \
+            > "$RUNNER_TEMP/backend.log" 2>&1 &
+          backend=$!
+          trap 'kill $backend 2>/dev/null || true' EXIT
+          for _ in $(seq 1 30); do
+            curl --silent --fail http://127.0.0.1:8791/health >/dev/null && break
+            sleep 1
+          done
+          ./zig-out/bin/agent-pabrik-ui --smoke --base-url http://127.0.0.1:8791 \
+            --cwd "$RUNNER_TEMP/workspace" --prompt pwd

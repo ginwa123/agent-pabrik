@@ -1,52 +1,49 @@
-# AGENTS.md — agent-pabrik-ui
+# AGENTS.md — the window (`ui/`)
 
-Rules for anyone (human or agent) changing this window.
+The repo-wide rules (one-line comment blocks, ≤2000 lines, no `catch unreachable`, no bare `std.debug.print`,
+behaviour tests) are in [`../AGENTS.md`](../AGENTS.md) and apply here unchanged. What follows is only what this
+module adds.
 
-## The non-negotiables
+## The non-negotiables of this module
 
-1. **macOS works first.** `zig build` and `zig build test` must pass **here** before a change is called done.
-   Never describe a build as working unless you ran it and saw it exit 0.
-2. **A comment block is at most ONE line.** As many single-line comments as you like; a blank line or a line
-   of code ends a block. This includes `//!` and `///`.
-3. **No `.zig` file may exceed 2000 lines**, and this app aims for under 1000. Split the module instead.
-4. **MVVM is the law.** Only `view_model.zig` writes state. `view.zig` declares and raises intents and never
+1. **The window works on macOS first.** `zig build ui` and `zig build test:ui` must pass **here** before a change is
+   called done. Never describe a build as working unless you ran it and saw it exit 0.
+2. **MVVM is the law.** Only `view_model.zig` writes state. `view.zig` declares and raises intents and never
    assigns a field — the one exception is the input widgets' own contract (`vm.field.value`, and the height a
    multiline field needs for the lines it holds). `app.zig` holds no widget code, and `main.zig` is the only
-   `pub fn main`.
-5. **`api.zig`, `job.zig` and `wire.zig` are pure.** Nothing under them imports a widget, a window or a draw
+   `pub fn main` in the module.
+3. **`api.zig`, `job.zig` and `wire.zig` are pure.** Nothing under them imports a widget, a window or a draw
    call, which is what lets every rule in them be tested without a display.
-6. **The backend is not this repo.** No endpoint is added here to make the UI easier; the UI talks to the
-   REST surface agent-pabrik already serves.
-7. **No `catch unreachable` and no bare `std.debug.print`.** A failure a person can hit gets a sentence in
-   the sidebar's status line; a diagnostic goes through `glinlandui.log`.
+4. **No endpoint is added for the window.** It talks to the REST surface this repo already serves; if a screen
+   needs new data, the server grows a field, and the window reads it.
 
 ## Verify before you report
 
+From the repository root:
+
 ```sh
-zig build                  # the app
-zig build test --summary all   # unit + headless E2E
-zig build zginlint:check   # the house style gate
-zig fmt --check build.zig src
+zig build ui -Drequire-real-curl=true        # the window
+zig build test:ui -Drequire-real-curl=true --summary all   # unit + headless E2E
+zig build zginlint:check                     # the house style gate, both trees
+zig fmt --check build.zig src ui
 ```
 
-`zginlint` now reports the files it read, not the files that had a finding: `0 finding(s) in 13 file(s)` is
-a clean tree, `0 in 0` would mean nothing was read. It does walk `src` (and `build.zig`), so the count is a
-check in itself — if it stops saying 13, something stopped being linted. Two-line comment blocks, `catch
-unreachable` and a bare `std.debug.print` are what it catches; module size is still a review rule.
+`zginlint` reports the files it read, not the files that had a finding: `0 finding(s) in 38 file(s)` is a
+clean repo, `0 in 0` would mean nothing was read. If the count drops, something stopped being linted.
 
 ## Layout
 
 ```
-src/di?                  none: an app this size wires its three dependencies in app.zig
-src/api.zig              Transport / Client / Result — the one seam a test replaces
-src/job.zig              Kind + Job: one request on the Io pool, one `finished` flag, one arena
-src/sse.zig              the SSE reader thread, the frame parser, and the queue the frame drains
-src/wire.zig             Session / Message / Transcript / Listing, plus `folderName` and `toolOutput`
-src/view_model.zig       chats + lines + draft + notice + selection + the settings draft
-src/view.zig             sidebar, transcript, composer; ids `app.newchat`, `app.chat.N`, `app.send`
-src/app.zig              App: client, vm, theme; `content` is the window's root function
-src/main.zig             window + Host + pump + CLI
-src/e2e_test.zig         the acceptance path against a stateful stub backend
+ui/src/di?               none: an app this size wires its three dependencies in app.zig
+ui/src/api.zig           Transport / Client / Result — the one seam a test replaces
+ui/src/job.zig           Kind + Job: one request on the Io pool, one `finished` flag, one arena
+ui/src/sse.zig           the SSE reader thread, the frame parser, and the queue the frame drains
+ui/src/wire.zig          Session / Message / Transcript / Listing, plus `folderName` and `toolOutput`
+ui/src/view_model.zig    chats + lines + draft + notice + selection + the settings draft
+ui/src/view.zig          sidebar, transcript, composer, settings; ids `app.newchat`, `app.chat.N`, `app.send`
+ui/src/app.zig           App: client, vm, theme; `content` is the window's root function
+ui/src/main.zig          window + Host + pump + CLI
+ui/src/e2e_test.zig      the acceptance path against a stateful stub backend
 ```
 
 ## Rules that are easy to get wrong

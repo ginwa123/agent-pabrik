@@ -1,9 +1,10 @@
 # AGENTS.md — working on agent-pabrik
 
-`agent-pabrik` is a **minimalist AI coding agent backend**: one process that runs an agent loop (model → tool
-call → tool result → answer), exposes it over REST + SSE, keeps every session in SQLite, and offers its one tool
-to MCP clients over HTTP or stdio. There is exactly one tool — `command` — and that is deliberate. Small
-surface, small files, no framework machinery.
+`agent-pabrik` is a **minimalist AI coding agent**: one server, and a desktop window onto it. The server runs an
+agent loop (model → tool call → tool result → answer), exposes it over REST + SSE, keeps every session in SQLite,
+and offers its one tool to MCP clients over HTTP or stdio. There is exactly one tool — `command` — and that is
+deliberate. Small surface, small files, no framework machinery. The window (`ui/`) is a client of that surface and
+nothing more; its own rules live in [`ui/AGENTS.md`](ui/AGENTS.md).
 
 ## Stack, and nothing else
 
@@ -16,9 +17,9 @@ surface, small files, no framework machinery.
 
 ## The rules of this repo
 
-1. **A comment block is ONE line.** `zig build zginlint:check` runs `zginlint --max-comment-lines 1` over `src`
-   and `build.zig` and must report `0 finding(s)`. A block is a run of comment-only lines, so a two-line
-   explanation already fails. There is no suppression and no baseline.
+1. **A comment block is ONE line.** `zig build zginlint:check` runs `zginlint --max-comment-lines 1` over `src`,
+   `ui` and `build.zig` — one count for both trees, `0 finding(s) in 38 file(s)` — and any finding fails the run.
+   A block is a run of comment-only lines, so a two-line explanation already fails. No suppression, no baseline.
 2. **A file may carry at most 2000 code lines** (`zginlint/max-file-lines`). When a file reaches that, split it
    by seam (store / service / handlers), never by line count.
 3. **No `catch unreachable`** (`zginlint/no-catch-unreachable`) — use `catch @panic("why")` or propagate.
@@ -56,13 +57,36 @@ src/app.zig               one App: db, sessions, tool, model, broker, and the ba
 src/cli/                  args.zig (pure argv parsing) + runner.zig (the commands)
 ```
 
+The window is its own module under `ui/`; its rules, and the traps this toolkit sets, are in
+[`ui/AGENTS.md`](ui/AGENTS.md).
+
+```
+ui/src/main.zig           window, Host, `--base-url`, `--smoke`
+ui/src/app.zig            the Activity: owns the client and the ViewModel, declares `content`
+ui/src/view_model.zig     the only place the window's state is written; every public fn is an intent
+ui/src/view.zig           pure declaration: sidebar, transcript, composer, settings pane
+ui/src/api.zig            REST behind one injectable transport (kabelweb, or a stub)
+ui/src/sse.zig            the event stream: one SSE connection per chat, read on its own thread
+ui/src/job.zig            one call off the frame loop, collected when it lands
+ui/src/wire.zig           the server's JSON read into owned values
+ui/src/smoke.zig          the no-window round trip the smoke job runs
+ui/src/e2e_test.zig       the acceptance path, headless
+```
+
 ## Gates — all green before you call it done
 
 ```sh
-zig build                        # compiles the exe
-zig build test --summary all     # prints "N/N tests passed"
-zig build zginlint:check         # prints "0 finding(s) in 0 file(s)"
+zig build                        # the server (no window toolchain needed)
+zig build ui                     # the window, into zig-out/bin/agent-pabrik-ui
+zig build test --summary all     # everything: 89 server + 34 window tests, prints "N/N tests passed"
+zig build test:backend           # the server alone
+zig build test:ui                # the window alone
+zig build zginlint:check         # prints "0 finding(s) in 38 file(s)"
 ```
+
+Thresholds to expect: **89 server tests, 34 window tests, 123 in `zig build test`**, and the lint count is the
+number of files both trees hold (`src` 26, `ui` 12, plus `build.zig`). If the count drops, something stopped being
+linted — that is a failure even when it says `0 finding(s)`.
 
 Plus, on macOS, prove the thing still works end to end:
 

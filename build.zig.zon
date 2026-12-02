@@ -1,23 +1,25 @@
 .{
     .name = .agent_pabrik,
-    .version = "0.1.0",
+    .version = "0.2.0",
     .fingerprint = 0xe8504e311634b3c5,
     .minimum_zig_version = "0.16.0",
     .dependencies = .{
-        // Web framework: pure-Zig HTTP server (REST + SSE) plus a libcurl client.
-        // Pinned to a commit ON main; `.hash` is over the tree, not the commit.
-        // To move it: `zig fetch "git+https://github.com/ginwa123/kabelweb.git#<sha>"`.
+        // Web framework: pure-Zig HTTP server (REST + SSE) plus a libcurl client. One pin for both apps.
         .kabelweb = .{
             .url = "git+https://github.com/ginwa123/kabelweb.git#3c872845e70f5ff5acc4ea827ee659ffd7dc0c41",
             .hash = "kabelweb-0.0.0-vhZam9FikAD6_aEY58IzzOKPvDFvnXk7Yct20unmWgF8",
         },
-        // Self-contained sqlite3 + openssl + libpq package. Built with
-        // `-Ddb_used=sqlite`, so only the vendored sqlite3 compiles in.
+        // Self-contained sqlite3 + openssl + libpq package, built with `-Ddb_used=sqlite`.
         .databases = .{
             .url = "git+https://github.com/ginwa123/ruangsql.git#df71b441ddc966b3392ed89558bd513a485ee044",
             .hash = "databases-0.0.0-vy-BCNyYBgAr0Z08ttKRFycgK5rKe7Ex_Fb6ZgtnYL8e",
         },
-        // The lint gate: `zig build zginlint:check` must report 0 findings.
+        // The window's toolkit: Cocoa/Metal on macOS, Wayland on Linux, Win32 on Windows.
+        .glinlandui = .{
+            .url = "git+https://github.com/ginwa123/glinlandui.git#c695c63d0e9cfbb9afb8f611e66b375d38a82ac6",
+            .hash = "glinlandui-0.0.0-ngP3Rpe6PAB_GmNFkRn1aAJg8ByP6FqSNtFheaAkWrTe",
+        },
+        // The lint gate: `zig build zginlint:check` must report 0 findings over src, ui and build.zig.
         .zginlint = .{
             .url = "git+https://github.com/ginwa123/zglint.git#a3ae4c409c534b1120d80210014c4e3c2050cc81",
             .hash = "zginlint-0.0.0-0kYHplghAQBfGa94jkJ7FO3PDlshgZSmOsi94G8BanHi",
@@ -27,6 +29,8 @@
         "build.zig",
         "build.zig.zon",
         "src",
+        "ui",
+        "docs",
         "AGENTS.md",
         "README.md",
         "LICENSE",
