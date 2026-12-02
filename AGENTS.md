@@ -1,0 +1,67 @@
+# AGENTS.md — agent-pabrik-ui
+
+Rules for anyone (human or agent) changing this window.
+
+## The non-negotiables
+
+1. **macOS works first.** `zig build` and `zig build test` must pass **here** before a change is called done.
+   Never describe a build as working unless you ran it and saw it exit 0.
+2. **A comment block is at most ONE line.** As many single-line comments as you like; a blank line or a line
+   of code ends a block. This includes `//!` and `///`.
+3. **No `.zig` file may exceed 2000 lines**, and this app aims for under 1000. Split the module instead.
+4. **MVVM is the law.** Only `view_model.zig` writes state. `view.zig` declares and raises intents and never
+   assigns a field (the one exception is `vm.field.value`, which is the input widget's own contract).
+   `app.zig` holds no widget code, and `main.zig` is the only `pub fn main`.
+5. **`api.zig`, `job.zig` and `wire.zig` are pure.** Nothing under them imports a widget, a window or a draw
+   call, which is what lets every rule in them be tested without a display.
+6. **The backend is not this repo.** No endpoint is added here to make the UI easier; the UI talks to the
+   REST surface agent-pabrik already serves.
+7. **No `catch unreachable` and no bare `std.debug.print`.** A failure a person can hit gets a sentence in
+   the sidebar's status line; a diagnostic goes through `glinlandui.log`.
+
+## Verify before you report
+
+```sh
+zig build                  # the app
+zig build test --summary all   # unit + headless E2E
+zig build zginlint:check   # the house style gate
+zig fmt --check build.zig src
+```
+
+`zginlint` in the pinned revision reports `0 finding(s) in 0 file(s)` — it walks no files, here and in the
+sibling repos. Treat the gates above as the real ones and check the style rules by hand.
+
+## Layout
+
+```
+src/di?                  none: an app this size wires its three dependencies in app.zig
+src/api.zig              Transport / Client / Result — the one seam a test replaces
+src/job.zig              Kind + Job: one request on the Io pool, one `finished` flag, one arena
+src/wire.zig             Session / Message / Transcript / Listing, plus `folderName` and `toolOutput`
+src/view_model.zig       chats + lines + draft + notice + selection + poll cadence
+src/view.zig             sidebar, transcript, composer; ids `app.newchat`, `app.chat.N`, `app.send`
+src/app.zig              App: client, vm, theme; `content` is the window's root function
+src/main.zig             window + Host + pump + CLI
+src/e2e_test.zig         the acceptance path against a stateful stub backend
+```
+
+## Rules that are easy to get wrong
+
+- **The ViewModel must not move after `start()`.** The `Field` binds a pointer to its own buffer and the
+  transport holds `*Client`, so both are heap-allocated and their addresses never change. An `App` returned
+  by value from `init` would move them.
+- **A job's arena owns its answer.** `api.Client` writes the response body into `job.arena()`; read the
+  body into the model's own arena *before* `job.destroy`, or the slice dangles.
+- **`readShow` rebuilds the transcript.** Lines are allocated in a fresh arena that replaces
+  `lines_arena`, so a poll never leaks and a frame never sees half-updated text. The sidebar has its own
+  arena for the same reason — refreshing one must not free the other's strings.
+- **A click's context must outlive the frame.** `row_ctxs` lives in the ViewModel and is re-pointed each
+  frame; a stack-allocated context would be gone by the time the click runs.
+- **Polling needs frames.** `frame.requestFrame()` plus the window's `setAnimating` are what make a
+  timer-driven change visible; without them the loop idles and the transcript never updates.
+- **`Tool.arguments` is a JSON string inside a JSON string.** The wire decoder uses
+  `.allocate = .alloc_always`, without which the strings alias the response body and are freed with it.
+- **`cwd` is nullable in SQLite on purpose.** ruangsql binds an empty argument as NULL, so a `NOT NULL`
+  column would fail every session created without a folder.
+- **A send is refused while a run is in flight** (`409` from the backend). The model keeps `busy()` true
+  until the transcript ends on an assistant turn with no tool calls, so the button is disabled instead.

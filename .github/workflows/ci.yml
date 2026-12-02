@@ -1,0 +1,138 @@
+# CI: build, test and smoke the window on macOS, Linux and Windows.
+#
+# Every leg builds the toolkit's own window stack (Cocoa/Metal, Wayland/Vulkan, Win32/D3D11) and runs the
+# headless E2E suite, which drives the real App against a stub backend. The `smoke` job is the only place
+# that talks to a real agent-pabrik over REST, because that is the one thing a stub cannot prove.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test / ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            label: Linux
+          - os: macos-15
+            label: macOS
+          - os: windows-2022
+            label: Windows
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: "0.16.0"
+
+      # The toolkit's Linux window stack: wayland-client/EGL/GLES3 plus the pango/cairo text path.
+      # Its build shells out to /usr/sbin/wayland-scanner, which is why the binary is symlinked there.
+      - name: Install the Linux native dependencies
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config fonts-dejavu-core \
+            libcairo2-dev libegl-dev libfontconfig1-dev libfreetype6-dev libfribidi-dev \
+            libglib2.0-dev libgles-dev libharfbuzz-dev libpango1.0-dev libpixman-1-dev \
+            libpng-dev libwayland-dev libcurl4-openssl-dev libssl-dev
+          scanner="$(command -v wayland-scanner)"
+          test -n "$scanner"
+          sudo ln -sf "$scanner" /usr/sbin/wayland-scanner
+          echo "C_INCLUDE_PATH=/usr/lib/$(gcc -print-multiarch)/glib-2.0/include" >> "$GITHUB_ENV"
+
+      # kabelweb links the platform's own curl + openssl; Homebrew keeps them out of the default paths.
+      - name: Install the macOS curl and openssl kegs
+        if: runner.os == 'macOS'
+        run: brew install curl openssl@3
+
+      # kabelweb's probe only takes the system path on Windows when vcpkg has BOTH curl and openssl.
+      - name: Install libcurl and OpenSSL (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:VCPKG_DEFAULT_HOST_TRIPLET = "x64-windows"
+          & C:\vcpkg\vcpkg.exe install --recurse curl:x64-windows openssl:x64-windows
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg install failed with exit code $LASTEXITCODE" }
+
+      - name: Check formatting
+        run: zig fmt --check build.zig src
+
+      - name: Build
+        run: zig build -Drequire-real-curl=true
+
+      - name: Test (unit + headless E2E)
+        run: zig build test -Drequire-real-curl=true --summary all
+
+      - name: Lint (zginlint)
+        run: zig build zginlint:check
+
+  # The one thing the suite cannot prove: that this window can reach a real backend over REST.
+  # It clones and builds agent-pabrik, serves it with the offline `scripted` provider, then runs the
+  # production client through `--smoke` (create a session in a folder, post "pwd", poll the answer).
+  smoke:
+    name: Smoke / real backend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: "0.16.0"
+
+      - name: Install the backend's dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libcurl4-openssl-dev libssl-dev libsqlite3-dev sqlite3
+
+      - name: Build agent-pabrik
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/ginwa123/agent-pabrik.git "$RUNNER_TEMP/agent-pabrik"
+          cd "$RUNNER_TEMP/agent-pabrik"
+          zig build
+
+      - name: Serve the backend, then run the window's real REST round trip
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/workspace"
+          "$RUNNER_TEMP/agent-pabrik/zig-out/bin/agent-pabrik" \
+            serve --port 8791 --data-dir "$RUNNER_TEMP/data" --provider scripted \
+            > "$RUNNER_TEMP/backend.log" 2>&1 &
+          backend=$!
+          trap 'kill $backend 2>/dev/null || true' EXIT
+          for _ in $(seq 1 30); do
+            curl --silent --fail http://127.0.0.1:8791/health >/dev/null && break
+            sleep 1
+          done
+          zig build -Drequire-real-curl=true
+          ./zig-out/bin/agent-pabrik-ui --smoke --base-url http://127.0.0.1:8791 \
+            --cwd "$RUNNER_TEMP/workspace" --prompt pwd

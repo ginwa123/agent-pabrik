@@ -1,0 +1,613 @@
+// The ViewModel: the only place the window's state is written. Every public function is an intent.
+const std = @import("std");
+const glinlandui = @import("glinlandui");
+const input = glinlandui.components.input;
+const api = @import("api.zig");
+const job = @import("job.zig");
+const wire = @import("wire.zig");
+
+pub const max_chats = 64;
+pub const max_lines = 200;
+pub const max_draft = 1024;
+pub const max_notice = 240;
+pub const max_id = 64;
+pub const max_cwd = 1024;
+pub const poll_interval_ms: i64 = 300;
+/// A tool report is a transcript, not a screen: the card shows its head, not all 16 KiB of it.
+pub const max_tool_chars = 900;
+
+pub const field_id = "chat.input";
+
+pub const Role = enum { user, assistant, tool };
+
+/// One line of the conversation as the pane draws it.
+pub const Line = struct {
+    role: Role,
+    text: []const u8,
+};
+
+/// One row of the sidebar: what a person needs to pick the chat again.
+pub const Chat = struct {
+    id: []const u8,
+    title: []const u8,
+    cwd: []const u8,
+    messages: usize,
+    updated_at: i64,
+};
+
+pub const Status = enum { connecting, idle, running, failed };
+
+pub const Pump = struct {
+    ctx: ?*anyopaque = null,
+    set_fn: *const fn (?*anyopaque, bool) void = noop,
+
+    pub fn set(self: Pump, on: bool) void {
+        self.set_fn(self.ctx, on);
+    }
+
+    fn noop(_: ?*anyopaque, _: bool) void {}
+};
+
+/// Where a new chat's working directory comes from: the system folder picker, or a test's answer.
+pub const Dialogs = struct {
+    ctx: ?*anyopaque = null,
+    pick_fn: *const fn (?*anyopaque, std.mem.Allocator) ?[]const u8 = pickWithTheSystem,
+
+    pub fn pickFolder(self: Dialogs, allocator: std.mem.Allocator) ?[]const u8 {
+        return (self.pick_fn)(self.ctx, allocator);
+    }
+};
+
+fn pickWithTheSystem(_: ?*anyopaque, allocator: std.mem.Allocator) ?[]const u8 {
+    if (!glinlandui.file_dialog.available()) return null;
+    const selection = glinlandui.file_dialog.openFolder(allocator, .{
+        .kind = .open_folder,
+        .title = "Pick the folder this chat works in",
+        .accept_label = "Use this folder",
+        .modal = true,
+    }) catch return null;
+    return selection.first();
+}
+
+pub const ViewModel = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    transport: api.Transport,
+    dialogs: Dialogs,
+    pump: Pump = .{},
+    theme: glinlandui.theme.Theme = glinlandui.theme.dark,
+
+    // The sidebar is rebuilt from the backend on every refresh, so its strings live in their own arena.
+    chats_arena: std.heap.ArenaAllocator,
+    chats: []Chat = &.{},
+    selected: usize = 0,
+
+    // The conversation is rebuilt the same way, and its strings outlive a single frame.
+    lines_arena: std.heap.ArenaAllocator,
+    lines: []Line = &.{},
+    showing_title: []const u8 = "",
+    showing_cwd: []const u8 = "",
+
+    draft: [max_draft:0]u8 = [_:0]u8{0} ** max_draft,
+    draft_len: usize = 0,
+    field: input.Field = .{},
+
+    status: Status = .connecting,
+    notice: [max_notice:0]u8 = [_:0]u8{0} ** max_notice,
+    notice_len: usize = 0,
+
+    /// The chat the user asked for, kept here because the sidebar is rebuilt under it.
+    wanted_id: [max_id:0]u8 = [_:0]u8{0} ** max_id,
+    wanted_len: usize = 0,
+
+    /// Where a folder the picker returned is kept until the create request is built.
+    picked_cwd: [max_cwd:0]u8 = [_:0]u8{0} ** max_cwd,
+    picked_len: usize = 0,
+
+    work: ?*job.Job = null,
+    running: bool = false,
+    poll_at_ms: i64 = 0,
+    started: bool = false,
+
+    /// A row's click context: a callback runs AFTER the frame that declared it, so the context is owned here.
+    row_ctxs: [max_chats]RowCtx = undefined,
+
+    pub const RowCtx = struct {
+        vm: *ViewModel,
+        index: usize,
+    };
+
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, transport: api.Transport, dialogs: Dialogs) !*ViewModel {
+        const self = try gpa.create(ViewModel);
+        self.* = .{
+            .gpa = gpa,
+            .io = io,
+            .transport = transport,
+            .dialogs = dialogs,
+            .chats_arena = std.heap.ArenaAllocator.init(gpa),
+            .lines_arena = std.heap.ArenaAllocator.init(gpa),
+        };
+        return self;
+    }
+
+    pub fn deinit(self: *ViewModel) void {
+        if (self.work) |pending| pending.destroy(self.gpa);
+        self.work = null;
+        self.chats_arena.deinit();
+        self.lines_arena.deinit();
+        self.gpa.destroy(self);
+    }
+
+    /// `onCreate`: the field takes the keyboard and its callbacks are this model's own intents.
+    pub fn start(self: *ViewModel, theme: glinlandui.theme.Theme) void {
+        self.theme = theme;
+        self.field = .{
+            .id = .{ .text = field_id },
+            .font_size = theme.type_scale.body,
+            .bg = theme.colors.surface,
+            .fg = theme.colors.text,
+            .sel_bg = theme.colors.surface_variant,
+            .sel_fg = theme.colors.text,
+            .caret_fg = theme.colors.primary,
+            .focus_ring = theme.colors.primary,
+            .placeholder = "Ask the agent to do something…",
+            .placeholder_fg = theme.colors.text_dim,
+            .radius = glinlandui.props.Radius.all(8),
+            .pad = glinlandui.props.Pad.axes(10, 10),
+            .border = .{ .width = .{ .px = 1 }, .color = theme.colors.divider },
+            .w = .grow,
+            .h = .{ .fixed = 36 },
+            .on_change = .{ .f = onDraft, .ctx = self },
+            .on_submit = .{ .f = onSubmit, .ctx = self },
+        };
+        self.field.bind();
+        self.started = true;
+        self.say("looking for agent-pabrik…", .{});
+        self.refreshList();
+        glinlandui.frame.setFocus(field_id);
+    }
+
+    // ---- what the view reads -------------------------------------------------------------------
+
+    pub fn draftText(self: *const ViewModel) []const u8 {
+        return self.draft[0..self.draft_len];
+    }
+
+    pub fn noticeText(self: *const ViewModel) []const u8 {
+        return self.notice[0..self.notice_len];
+    }
+
+    pub fn hasChat(self: *const ViewModel) bool {
+        return self.showing_title.len > 0;
+    }
+
+    pub fn busy(self: *const ViewModel) bool {
+        return self.running or (self.work != null);
+    }
+
+    pub fn canSend(self: *const ViewModel) bool {
+        return self.hasChat() and !self.busy() and self.draftText().len > 0;
+    }
+
+    // ---- intents the view raises ---------------------------------------------------------------
+
+    fn onDraft(raw: ?*anyopaque, text: []const u8) void {
+        const self: *ViewModel = @ptrCast(@alignCast(raw.?));
+        self.setDraft(text);
+    }
+
+    fn onSubmit(raw: ?*anyopaque, text: []const u8) bool {
+        const self: *ViewModel = @ptrCast(@alignCast(raw.?));
+        return self.send(text);
+    }
+
+    pub fn setDraft(self: *ViewModel, text: []const u8) void {
+        const length = @min(text.len, max_draft);
+        @memcpy(self.draft[0..length], text[0..length]);
+        self.draft[length] = 0;
+        self.draft_len = length;
+    }
+
+    /// Enter in the field and the Send button are the same intent; true means the draft was taken.
+    pub fn send(self: *ViewModel, text: []const u8) bool {
+        const trimmed = std.mem.trim(u8, text, " \t\r\n");
+        if (trimmed.len == 0 or self.busy() or self.showing_title.len == 0) return false;
+        const pending = self.beginJob(.send) orelse return false;
+        const arena = pending.arena();
+        const content = quote(arena, trimmed) catch {
+            self.abandon(pending);
+            return false;
+        };
+        const body = std.fmt.allocPrint(arena, "{{\"content\":{s}}}", .{content}) catch {
+            self.abandon(pending);
+            return false;
+        };
+        const path = std.fmt.allocPrint(arena, "/api/sessions/{s}/messages", .{self.wantedId()}) catch {
+            self.abandon(pending);
+            return false;
+        };
+
+        pending.request = .{ .method = "POST", .path = path, .body = body };
+        pending.start(self.transport);
+        self.pump.set(true);
+        self.setDraft("");
+        self.status = .running;
+        self.say("the agent is working…", .{});
+        return true;
+    }
+
+    /// "New chat": pick the folder the agent will work in, then ask the backend for a session bound to it.
+    pub fn newChat(self: *ViewModel) void {
+        if (self.busy()) return;
+        const picked = self.dialogs.pickFolder(self.gpa) orelse {
+            self.say("no folder picked — a chat needs a working directory", .{});
+            return;
+        };
+        defer self.gpa.free(picked);
+        if (picked.len == 0 or !std.fs.path.isAbsolute(picked)) {
+            self.say("the picked path is not absolute", .{});
+            return;
+        }
+        self.picked_len = @min(picked.len, max_cwd);
+        @memcpy(self.picked_cwd[0..self.picked_len], picked[0..self.picked_len]);
+        self.picked_cwd[self.picked_len] = 0;
+        const cwd = self.picked_cwd[0..self.picked_len];
+
+        const pending = self.beginJob(.create) orelse return;
+        const arena = pending.arena();
+        const title = quote(arena, wire.folderName(cwd)) catch return self.abandon(pending);
+        const folder = quote(arena, cwd) catch return self.abandon(pending);
+        const body = std.fmt.allocPrint(arena, "{{\"title\":{s},\"cwd\":{s}}}", .{ title, folder }) catch return self.abandon(pending);
+
+        pending.request = .{ .method = "POST", .path = "/api/sessions", .body = body };
+        pending.start(self.transport);
+        self.pump.set(true);
+        self.status = .connecting;
+        self.say("opening a chat in {s}", .{cwd});
+    }
+
+    pub fn select(self: *ViewModel, index: usize) void {
+        if (index >= self.chats.len or index == self.selected) return;
+        self.selected = index;
+        self.remember(self.chats[index].id);
+        self.openSession(self.chats[index].id);
+    }
+
+    pub fn reload(self: *ViewModel) void {
+        if (self.work == null) self.refreshList();
+    }
+
+    // ---- the backend calls ---------------------------------------------------------------------
+
+    fn beginJob(self: *ViewModel, kind: job.Kind) ?*job.Job {
+        if (self.work != null) return null;
+        const pending = job.Job.create(self.gpa, self.io, kind) catch return null;
+        self.work = pending;
+        return pending;
+    }
+
+    fn abandon(self: *ViewModel, pending: *job.Job) void {
+        if (self.work == pending) self.work = null;
+        pending.destroy(self.gpa);
+        self.status = .failed;
+        self.say("out of memory building the request", .{});
+    }
+
+    /// Milliseconds on the wall clock, which is what the poll cadence is measured against.
+    pub fn nowMs(self: *const ViewModel) i64 {
+        return wallMs(self.io);
+    }
+
+    fn refreshList(self: *ViewModel) void {
+        const pending = self.beginJob(.list) orelse return;
+        pending.request = .{ .path = "/api/sessions" };
+        pending.start(self.transport);
+        self.pump.set(true);
+    }
+
+    fn openSession(self: *ViewModel, id: []const u8) void {
+        const pending = self.beginJob(.show) orelse return;
+        const path = std.fmt.allocPrint(pending.arena(), "/api/sessions/{s}", .{id}) catch {
+            _ = self.abandon(pending);
+            return;
+        };
+        pending.request = .{ .path = path };
+        pending.start(self.transport);
+        self.pump.set(true);
+        self.say("loading the chat…", .{});
+    }
+
+    // ---- the frame ----------------------------------------------------------------------------
+
+    /// Called once per frame: collect a finished call, keep the poll going, and ask for the next frame.
+    pub fn tick(self: *ViewModel) void {
+        if (!self.started) return;
+        self.collect();
+        if (self.running and self.nowMs() >= self.poll_at_ms and self.work == null) self.pollTranscript();
+        const waiting = self.busy();
+        self.pump.set(waiting);
+        if (waiting) glinlandui.frame.requestFrame();
+    }
+
+    fn pollTranscript(self: *ViewModel) void {
+        if (self.wantedId().len == 0) return;
+        const pending = self.beginJob(.show) orelse return;
+        const path = std.fmt.allocPrint(pending.arena(), "/api/sessions/{s}", .{self.wantedId()}) catch {
+            _ = self.abandon(pending);
+            return;
+        };
+        pending.request = .{ .path = path };
+        pending.start(self.transport);
+        self.poll_at_ms = self.nowMs() + poll_interval_ms;
+    }
+
+    fn collect(self: *ViewModel) void {
+        const pending = self.work orelse return;
+        if (!pending.poll()) return;
+        const answer = pending.take();
+        const kind = pending.kind;
+        self.work = null;
+        self.apply(kind, answer);
+        pending.destroy(self.gpa);
+    }
+
+    fn apply(self: *ViewModel, kind: job.Kind, answer: api.Result) void {
+        if (answer.failed) return self.fail(answer);
+        switch (kind) {
+            .list => if (answer.ok()) self.readList(answer.body) else self.refuse(answer),
+            .show => if (answer.ok()) self.readShow(answer.body) else self.refuse(answer),
+            .create => if (answer.ok()) self.readCreated(answer.body) else self.refuse(answer),
+            .send => if (answer.status == 202) {
+                self.running = true;
+                self.status = .running;
+                self.poll_at_ms = self.nowMs() + poll_interval_ms;
+                self.say("the agent is working…", .{});
+            } else self.refuse(answer),
+            .none => {},
+        }
+    }
+
+    fn fail(self: *ViewModel, answer: api.Result) void {
+        self.status = .failed;
+        self.running = false;
+        self.say("{s}", .{answer.error_message});
+    }
+
+    fn refuse(self: *ViewModel, answer: api.Result) void {
+        self.status = .failed;
+        self.running = false;
+        const detail = if (answer.body.len > 0) answer.body[0..@min(answer.body.len, 120)] else answer.statusLabel();
+        if (answer.status == 409) {
+            self.say("that chat is already running", .{});
+            return;
+        }
+        self.say("{s}: {s}", .{ answer.statusLabel(), detail });
+    }
+
+    fn readList(self: *ViewModel, body: []const u8) void {
+        self.resetChats();
+        const arena = self.chats_arena.allocator();
+        const read = wire.listing(arena, body) catch {
+            self.status = .failed;
+            self.say("the session list is not JSON this app understands", .{});
+            return;
+        };
+        const count = @min(read.sessions.len, max_chats);
+        const chats = arena.alloc(Chat, count) catch {
+            self.status = .failed;
+            self.say("out of memory listing the chats", .{});
+            return;
+        };
+        for (read.sessions[0..count], 0..) |session, index| {
+            chats[index] = .{
+                .id = session.id,
+                .title = if (session.title.len > 0) session.title else "untitled",
+                .cwd = session.cwd,
+                .messages = session.message_count,
+                .updated_at = session.updated_at,
+            };
+        }
+        self.chats = chats;
+        self.selected = self.indexOfWanted();
+        if (chats.len == 0) {
+            self.status = .idle;
+            self.say("no chats yet — press New chat", .{});
+            return;
+        }
+        self.remember(chats[self.selected].id);
+        if (self.showing_title.len == 0) {
+            self.openSession(chats[self.selected].id);
+        } else {
+            self.status = .idle;
+            self.say("{d} chat{s}", .{ chats.len, if (chats.len == 1) "" else "s" });
+        }
+    }
+
+    fn readShow(self: *ViewModel, body: []const u8) void {
+        var fresh = std.heap.ArenaAllocator.init(self.gpa);
+        errdefer fresh.deinit();
+        const arena = fresh.allocator();
+        const read = wire.transcript(arena, body) catch {
+            fresh.deinit();
+            self.status = .failed;
+            self.say("the transcript is not JSON this app understands", .{});
+            return;
+        };
+
+        const count = @min(read.messages.len, max_lines);
+        const first = read.messages.len - count;
+        var lines: std.ArrayList(Line) = .empty;
+        for (read.messages[first..]) |message| {
+            self.appendMessage(&lines, arena, message);
+        }
+
+        self.resetLines();
+        self.lines_arena.deinit();
+        self.lines_arena = fresh;
+        self.lines = lines.toOwnedSlice(arena) catch &.{};
+        self.showing_title = read.session.title;
+        self.showing_cwd = read.session.cwd;
+        if (read.session.id.len > 0) self.remember(read.session.id);
+        self.status = if (self.running) .running else .idle;
+        if (!self.running) self.say("{s}{s}{d} message{s}", .{
+            if (self.showing_title.len > 0) self.showing_title else "chat",
+            if (self.showing_cwd.len > 0) " · " else "",
+            read.messages.len,
+            if (read.messages.len == 1) "" else "s",
+        });
+        self.running = !endedTurn(read.messages);
+        if (!self.running) self.refreshList();
+    }
+
+    fn readCreated(self: *ViewModel, body: []const u8) void {
+        const session = wire.session(self.gpa, body) catch {
+            self.status = .failed;
+            self.say("the new chat came back in a shape this app does not know", .{});
+            return;
+        };
+        defer self.gpa.free(session.id);
+        defer self.gpa.free(session.title);
+        defer self.gpa.free(session.cwd);
+        defer self.gpa.free(session.model);
+        defer self.gpa.free(session.provider);
+        self.remember(session.id);
+        self.showing_title = "";
+        self.resetLines();
+        self.status = .idle;
+        self.say("chat ready in {s}", .{session.cwd});
+        self.refreshList();
+    }
+
+    fn appendMessage(self: *ViewModel, lines: *std.ArrayList(Line), arena: std.mem.Allocator, message: wire.Message) void {
+        _ = self;
+        const role = std.meta.stringToEnum(Role, message.role) orelse .tool;
+        if (role == .tool) {
+            const output = wire.toolOutput(arena, message.content);
+            const head = output[0..@min(output.len, max_tool_chars)];
+            lines.append(arena, .{ .role = .tool, .text = head }) catch {};
+            return;
+        }
+        if (role == .assistant and message.tool_calls.len > 0) {
+            for (message.tool_calls) |call| {
+                const text = std.fmt.allocPrint(arena, "{s} {s}", .{ call.name, call.arguments }) catch continue;
+                lines.append(arena, .{ .role = .tool, .text = text }) catch {};
+            }
+            if (message.content.len == 0) return;
+        }
+        if (message.content.len == 0) return;
+        lines.append(arena, .{ .role = role, .text = message.content }) catch {};
+    }
+
+    // ---- small pieces -------------------------------------------------------------------------
+
+    fn say(self: *ViewModel, comptime fmt: []const u8, args: anytype) void {
+        const written = std.fmt.bufPrint(&self.notice, fmt, args) catch "";
+        self.notice_len = written.len;
+    }
+
+    fn remember(self: *ViewModel, id: []const u8) void {
+        self.wanted_len = @min(id.len, max_id);
+        @memcpy(self.wanted_id[0..self.wanted_len], id[0..self.wanted_len]);
+        self.wanted_id[self.wanted_len] = 0;
+    }
+
+    pub fn wantedId(self: *const ViewModel) []const u8 {
+        return self.wanted_id[0..self.wanted_len];
+    }
+
+    fn indexOfWanted(self: *const ViewModel) usize {
+        const wanted = self.wantedId();
+        for (self.chats, 0..) |chat, index| {
+            if (std.mem.eql(u8, chat.id, wanted)) return index;
+        }
+        return 0;
+    }
+
+    fn resetChats(self: *ViewModel) void {
+        self.chats_arena.deinit();
+        self.chats_arena = std.heap.ArenaAllocator.init(self.gpa);
+        self.chats = &.{};
+        self.selected = 0;
+    }
+
+    fn resetLines(self: *ViewModel) void {
+        self.lines = &.{};
+        self.showing_title = "";
+        self.showing_cwd = "";
+    }
+};
+
+/// A run ends when the model answers without asking for another tool.
+fn endedTurn(messages: []const wire.Message) bool {
+    if (messages.len == 0) return true;
+    const last = messages[messages.len - 1];
+    return std.mem.eql(u8, last.role, "assistant") and last.tool_calls.len == 0;
+}
+
+fn quote(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    errdefer out.deinit();
+    try std.json.Stringify.value(text, .{}, &out.writer);
+    return out.toOwnedSlice();
+}
+
+/// A sidebar caption: how long ago the chat was touched, in the one unit that reads at a glance.
+pub fn wallMs(io: std.Io) i64 {
+    const nanoseconds: i128 = std.Io.Timestamp.now(io, .real).nanoseconds;
+    return @intCast(@divTrunc(nanoseconds, std.time.ns_per_ms));
+}
+
+pub fn ageLabel(now_ms: i64, then_ms: i64, buffer: []u8) []const u8 {
+    const seconds = @divTrunc(@max(now_ms - then_ms, 0), 1000);
+    if (seconds < 60) return std.fmt.bufPrint(buffer, "now", .{}) catch "";
+    if (seconds < 3600) return std.fmt.bufPrint(buffer, "{d}m", .{@divTrunc(seconds, 60)}) catch "";
+    if (seconds < 86_400) return std.fmt.bufPrint(buffer, "{d}h", .{@divTrunc(seconds, 3600)}) catch "";
+    return std.fmt.bufPrint(buffer, "{d}d", .{@divTrunc(seconds, 86_400)}) catch "";
+}
+
+test "a run ends on the assistant's answer and not on its tool call" {
+    const calling = [_]wire.Message{.{ .role = "assistant", .tool_calls = &.{.{ .name = "command" }} }};
+    const answering = [_]wire.Message{.{ .role = "assistant", .content = "done" }};
+
+    try std.testing.expect(!endedTurn(&calling));
+    try std.testing.expect(endedTurn(&answering));
+    try std.testing.expect(endedTurn(&.{}));
+}
+
+test "a caption says how long ago a chat was touched" {
+    var buffer: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("now", ageLabel(1_000, 400, &buffer));
+    try std.testing.expectEqualStrings("5m", ageLabel(300_000, 0, &buffer));
+    try std.testing.expectEqualStrings("2h", ageLabel(7_200_000, 0, &buffer));
+    try std.testing.expectEqualStrings("3d", ageLabel(259_200_000, 0, &buffer));
+}
+
+test "a draft is kept in the model, truncated at the field's own ceiling" {
+    var vm = try ViewModel.init(std.testing.allocator, std.testing.io, .{ .send_fn = api.sendOffline }, .{});
+    defer vm.deinit();
+
+    vm.setDraft("run the tests");
+    try std.testing.expectEqualStrings("run the tests", vm.draftText());
+
+    const long = "x" ** (max_draft + 20);
+    vm.setDraft(long);
+    try std.testing.expectEqual(max_draft, vm.draftText().len);
+}
+
+test "a chat cannot send before it has a session, and a blank draft is refused" {
+    var vm = try ViewModel.init(std.testing.allocator, std.testing.io, .{ .send_fn = api.sendOffline }, .{});
+    defer vm.deinit();
+
+    try std.testing.expect(!vm.send("hello"));
+    vm.showing_title = "demo";
+    try std.testing.expect(!vm.send("   "));
+    try std.testing.expectEqualStrings("", vm.noticeText());
+}
+
+test "a chat is remembered across a sidebar refresh by its id" {
+    var vm = try ViewModel.init(std.testing.allocator, std.testing.io, .{ .send_fn = api.sendOffline }, .{});
+    defer vm.deinit();
+
+    vm.remember("s_42");
+    try std.testing.expectEqualStrings("s_42", vm.wantedId());
+}

@@ -1,0 +1,33 @@
+.{
+    .name = .agent_pabrik_ui,
+    .version = "0.1.0",
+    .fingerprint = 0xdebf58e0e59aae74,
+    .minimum_zig_version = "0.16.0",
+    // Three dependencies, pinned by commit: a clone builds them from source, with no sibling checkouts.
+    //   glinlandui  the toolkit (Cocoa/Metal on macOS, Wayland on Linux, Win32 on Windows)
+    //   kabelweb    the libcurl-backed HTTP client this window talks to the backend with
+    //   zginlint    the linter behind `zig build zginlint:check`
+    // To work on a dependency locally, point its entry at a path (`.path = "../glinlandui"`).
+    .dependencies = .{
+        .glinlandui = .{
+            .url = "git+https://github.com/ginwa123/glinlandui.git#c695c63d0e9cfbb9afb8f611e66b375d38a82ac6",
+            .hash = "glinlandui-0.0.0-ngP3Rpe6PAB_GmNFkRn1aAJg8ByP6FqSNtFheaAkWrTe",
+        },
+        .kabelweb = .{
+            .url = "git+https://github.com/ginwa123/kabelweb.git#1726a5786b49f0c9469d99219232eb52f4766339",
+            .hash = "kabelweb-0.0.0-vhZamxGFkAAySnN2nnm_TkYfeUVob6NW2eiSoGZxjYod",
+        },
+        .zginlint = .{
+            .url = "git+https://github.com/ginwa123/zglint.git#48ba9bcb226bf912a45fb80e1f6259bab17d9858",
+            .hash = "zginlint-0.0.0-0kYHpg4dAQARigMlrQ54kyJUpbIlGU0fYVNhFMDuUvah",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "README.md",
+        "AGENTS.md",
+        "LICENSE",
+    },
+}
