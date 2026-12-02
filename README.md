@@ -13,26 +13,34 @@ a **sidebar** of recent chats with a **New chat** button, and a **main pane** th
 
 - **New chat** opens the system folder picker and asks the backend for a session bound to that folder
   (`POST /api/sessions {"title","cwd"}`). Every tool the agent runs afterwards starts in that folder.
-- **Recent chats** lists `GET /api/sessions` — title, age, message count, newest activity first — and opens
-  the one you pick. The selected row is the one in the header.
+- **Recent chats** lists `GET /api/sessions` — title, age, message count, model, newest activity first — and
+  opens the one you pick. The selected row is the one in the header.
+- **Picking a chat is instant.** The row already carries its title, folder and model, so the header and the
+  model chip are right in the frame after the click; the transcript says *opening …* while its read is in
+  flight and swaps in when it lands. The previous chat's event stream is closed on its own thread — a socket
+  that never speaks used to hold the frame for half a second, which is what made switching feel slow.
 - **The conversation** is the backend's transcript: your turns, the agent's turns, and each tool call with
   its output, drawn as cards. The pane follows the newest card, so a fresh turn is never below the fold.
 - **Send** (or Enter) posts `POST /api/sessions/:id/messages`, and the window watches
   `GET /api/sessions/:id/events` — the backend's **SSE** stream. Every turn, tool call and run end is pushed
   as it happens, on a thread of its own, so there is no poll timer and nothing to wait for.
-- **Settings** (sidebar) reads `GET /api/config` and changes it with `PATCH /api/config`: the provider
-  (`scripted` / `openai`), the model, the endpoint, the API key (write-only — it is never sent back to the
-  window), the step ceiling, and the **list of models a chat may pick**. The same pane shows both **MCP**
-  entry points (`POST …/mcp` and `agent-pabrik mcp`) and the tool registry from `GET /api/tools`.
-- **The settings are also one JSON document.** The pane edits the form or the document; the box can be
-  copied out and pasted back (`Apply JSON`), which is how a whole config — models included — is moved
-  between machines.
+- **Settings** (sidebar) reads `GET /api/config` and changes it with `PATCH /api/config`, one section at a
+  time: **provider** (`scripted` / `openai`) · **model**, with the backend's list as chips that fill the field ·
+  **endpoint and key**, the key being write-only and never sent back to the window · **limits**, the step
+  ceiling · **MCP** and **tools**, shown as what the backend serves. The head says *saved* or *unsaved
+  changes*, **Revert** throws a draft away, and a form the backend would answer `422` to — a step ceiling
+  outside 1–64, an endpoint that is not `http(s)`, an empty model — is refused in the pane before it is sent.
+- **The settings are also one JSON document.** The pane edits the form or the document; the box is
+  pretty-printed, can be copied out and pasted back (**Apply JSON**), or re-indented with **Format** — which
+  is how a whole config, models included, moves between machines.
 - **Each chat has its own model.** The header shows one chip per model and the active one in the accent;
   clicking another sends `PATCH /api/sessions/:id {"model": …}`, so this chat's next run asks it and no
   other chat is touched.
 - A backend that is not running is reported in one sentence, and the window stays usable.
 
 ![the settings pane: provider, model, endpoint, key, max steps, MCP and the tool list](docs/settings.png)
+
+![the same settings as one indented document, with Apply JSON, Format and Copy](docs/settings-json.png)
 
 ## Quick start
 

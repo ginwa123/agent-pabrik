@@ -142,6 +142,37 @@ fn add(buffer: []u8, at: usize, text: []const u8) usize {
     return text.len;
 }
 
+/// The settings as one document a person can read and edit: the same values, indented when asked.
+pub fn settingsDocument(arena: std.mem.Allocator, values: Settings, models: []const []const u8, pretty: bool) ![]const u8 {
+    const Document = struct {
+        provider: []const u8,
+        model: []const u8,
+        base_url: []const u8,
+        max_steps: usize,
+        shell_timeout_sec: u32,
+        models: []const []const u8,
+    };
+    var out: std.Io.Writer.Allocating = .init(arena);
+    errdefer out.deinit();
+    try std.json.Stringify.value(Document{
+        .provider = values.provider,
+        .model = values.model,
+        .base_url = values.base_url,
+        .max_steps = values.max_steps,
+        .shell_timeout_sec = values.shell_timeout_sec,
+        .models = models,
+    }, .{ .whitespace = if (pretty) .indent_2 else .minified }, &out.writer);
+    return out.toOwnedSlice();
+}
+
+/// The same for a change: what `Apply JSON` would send, written back as a document worth editing.
+pub fn patchText(arena: std.mem.Allocator, patch_value: Patch) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    errdefer out.deinit();
+    try std.json.Stringify.value(patch_value, .{ .emit_null_optional_fields = false, .whitespace = .indent_2 }, &out.writer);
+    return out.toOwnedSlice();
+}
+
 /// The human half of a tool's JSON report: its `output`, or the raw text when it is not one.
 pub fn toolOutput(arena: std.mem.Allocator, body: []const u8) []const u8 {
     const Report = struct { output: []const u8 = "" };

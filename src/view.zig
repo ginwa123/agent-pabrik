@@ -139,8 +139,12 @@ fn chatRowChildren(scope: *Scope) void {
     label(.{ .label = .{ .text = chat.title, .size = t.type_scale.label, .color = t.colors.text } });
     var age_buffer: [16]u8 = undefined;
     const age = view_model.ageLabel(view_model.wallMs(vm.io), chat.updated_at, &age_buffer);
+    const caption = if (chat.model.len > 0)
+        frame.formatText("{s} · {d} msg · {s}", .{ age, chat.messages, chat.model })
+    else
+        frame.formatText("{s} · {d} msg", .{ age, chat.messages });
     label(.{ .label = .{
-        .text = frame.formatText("{s} · {d} msg", .{ age, chat.messages }),
+        .text = caption,
         .size = t.type_scale.caption,
         .color = t.colors.text_dim,
     } });
@@ -225,10 +229,31 @@ fn settingsChildren(scope: *Scope) void {
     }, scope, settingsForm);
 }
 
+/// The head is the state of the pane: what it is doing, and whether the form is still a draft.
 fn settingsHead(scope: *Scope) void {
-    const t = scope.vm.theme;
+    const vm = scope.vm;
+    const t = vm.theme;
     label(.{ .label = .{ .text = "Settings", .size = t.type_scale.title, .color = t.colors.text } });
+    if (vm.settings.loading) {
+        label(.{ .label = .{ .text = "reading…", .size = t.type_scale.caption, .color = t.colors.primary } });
+    } else if (vm.settings.dirty) {
+        label(.{ .label = .{ .text = "unsaved changes", .size = t.type_scale.caption, .color = t.colors.primary } });
+    } else {
+        label(.{ .label = .{ .text = "saved", .size = t.type_scale.caption, .color = t.colors.text_dim } });
+    }
     spacer(.{ .text = "app.settings.head.space" });
+    if (vm.settings.dirty) {
+        button(.{
+            .id = .{ .text = "app.settings.reload" },
+            .label = .{ .text = "Revert", .size = t.type_scale.label, .color = t.colors.text },
+            .bg = t.colors.surface,
+            .hover_bg = t.colors.hover,
+            .radius = props.Radius.all(6),
+            .pad = props.Pad.axes(6, 12),
+            .disabled = vm.busy(),
+            .on_click = .{ .f = onReloadSettings, .ctx = vm },
+        });
+    }
     button(.{
         .id = .{ .text = "app.settings.close" },
         .label = .{ .text = "Close", .size = t.type_scale.label, .color = t.colors.text },
@@ -236,7 +261,7 @@ fn settingsHead(scope: *Scope) void {
         .hover_bg = t.colors.hover,
         .radius = props.Radius.all(6),
         .pad = props.Pad.axes(6, 14),
-        .on_click = .{ .f = onCloseSettings, .ctx = scope.vm },
+        .on_click = .{ .f = onCloseSettings, .ctx = vm },
     });
     button(.{
         .id = .{ .text = "app.settings.save" },
@@ -245,15 +270,33 @@ fn settingsHead(scope: *Scope) void {
         .hover_bg = t.colors.primary_hover,
         .radius = props.Radius.all(6),
         .pad = props.Pad.axes(6, 14),
-        .disabled = scope.vm.busy(),
-        .on_click = .{ .f = onSaveSettings, .ctx = scope.vm },
+        .disabled = vm.busy(),
+        .on_click = .{ .f = onSaveSettings, .ctx = vm },
     });
+}
+
+/// A section: its name, then one line saying what the fields under it decide.
+fn sectionTitle(scope: *Scope, name: []const u8, hint: []const u8) void {
+    const t = scope.vm.theme;
+    label(.{ .label = .{ .text = name, .size = t.type_scale.label, .color = t.colors.text } });
+    label(.{ .label = .{ .text = hint, .size = t.type_scale.caption, .color = t.colors.text_dim }, .wrap = true });
+}
+
+/// One labelled field, by its index in `view_model.settings_fields`.
+fn settingsField(scope: *Scope, index: usize) void {
+    const vm = scope.vm;
+    const t = vm.theme;
+    label(.{ .label = .{ .text = view_model.settings_fields[index].label, .size = t.type_scale.caption, .color = t.colors.text_dim } });
+    const field = &vm.settings_boxes[index];
+    field.value = settingsValue(vm, index);
+    textField(field);
 }
 
 fn settingsForm(scope: *Scope) void {
     const vm = scope.vm;
     const t = vm.theme;
-    label(.{ .label = .{ .text = "Provider", .size = t.type_scale.caption, .color = t.colors.text_dim } });
+
+    sectionTitle(scope, "Provider", "scripted answers offline — the prompt is the shell command. openai needs an endpoint and a key.");
     box(.{
         .id = .{ .text = "app.settings.provider" },
         .direction = .row,
@@ -261,21 +304,55 @@ fn settingsForm(scope: *Scope) void {
         .gap = .{ .px = 8 },
     }, scope, providerButtons);
 
-    inline for (view_model.settings_fields, 0..) |entry, index| {
-        label(.{ .label = .{ .text = entry.label, .size = t.type_scale.caption, .color = t.colors.text_dim } });
-        const field = &vm.settings_boxes[index];
-        field.value = settingsValue(vm, index);
-        textField(field);
+    sectionTitle(scope, "Model", "What a run asks, and the list this window offers for every chat.");
+    settingsField(scope, 0);
+    if (vm.settings.modelsView().len > 0) {
+        box(.{
+            .id = .{ .text = "app.settings.models" },
+            .direction = .row,
+            .w = .grow,
+            .gap = .{ .px = 6 },
+        }, scope, modelPickChips);
     }
 
+    sectionTitle(scope, "Endpoint and key", "Any OpenAI-compatible /chat/completions. The key is write-only: it is never sent back.");
+    settingsField(scope, 1);
+    settingsField(scope, 2);
+    label(.{ .label = .{
+        .text = if (vm.settings.api_key_set) "a key is stored — type a new one to replace it" else "no key is stored",
+        .size = t.type_scale.caption,
+        .color = t.colors.text_dim,
+    } });
+
+    sectionTitle(scope, "Limits", "Steps one run may take before it stops and reports back.");
+    settingsField(scope, 3);
+
     label(.{
-        .label = .{ .text = vm.settings.noticeText(), .size = t.type_scale.caption, .color = if (vm.busy()) t.colors.text else t.colors.text_dim },
+        .label = .{ .text = vm.settings.noticeText(), .size = t.type_scale.caption, .color = noticeColor(t, vm.settings.notice_kind) },
         .wrap = true,
     });
 
-    label(.{ .label = .{ .text = "Settings JSON — paste a document, or copy this one", .size = t.type_scale.caption, .color = t.colors.text_dim } });
+    sectionTitle(scope, "MCP", "Two ways a client reaches this backend's tools.");
+    label(.{ .label = .{ .text = frame.formatText("HTTP   {s}", .{vm.settings.mcpHttpText()}), .size = t.type_scale.body, .color = t.colors.text } });
+    label(.{ .label = .{ .text = frame.formatText("stdio   {s}", .{vm.settings.mcpStdioText()}), .size = t.type_scale.body, .color = t.colors.text } });
+
+    sectionTitle(scope, "Tools", "What the agent may call on this machine.");
+    for (vm.settings.tools[0..vm.settings.tool_count]) |tool| {
+        label(.{
+            .label = .{
+                .text = frame.formatText("{s} — {s}", .{ tool.name[0..tool.name_len], tool.description[0..tool.description_len] }),
+                .size = t.type_scale.body,
+                .color = t.colors.text,
+            },
+            .wrap = true,
+        });
+    }
+
+    sectionTitle(scope, "JSON", "The same settings as one document: edit and Apply, or Copy it out.");
     const json = &vm.settings_json;
     json.value = vm.settings.jsonText();
+    // A multiline field draws every line it holds, so its height has to follow the document.
+    json.h = .{ .fixed = @as(f32, @floatFromInt(22 * jsonLines(json.value) + 16)) };
     textField(json);
     box(.{
         .id = .{ .text = "app.settings.json.row" },
@@ -283,16 +360,45 @@ fn settingsForm(scope: *Scope) void {
         .w = .grow,
         .gap = .{ .px = 8 },
     }, scope, jsonButtons);
+}
 
-    label(.{ .label = .{ .text = "MCP", .size = t.type_scale.caption, .color = t.colors.text_dim } });
-    label(.{ .label = .{ .text = vm.settings.mcpHttpText(), .size = t.type_scale.body, .color = t.colors.text } });
-    label(.{ .label = .{ .text = vm.settings.mcpStdioText(), .size = t.type_scale.body, .color = t.colors.text } });
+fn noticeColor(t: theme_mod.Theme, kind: view_model.NoticeKind) glinlandui.Color {
+    return switch (kind) {
+        .err => t.colors.primary,
+        .ok => t.colors.text,
+        .info => t.colors.text_dim,
+    };
+}
 
-    label(.{ .label = .{ .text = "Tools", .size = t.type_scale.caption, .color = t.colors.text_dim } });
-    for (vm.settings.tools[0..vm.settings.tool_count]) |tool| {
-        label(.{
-            .label = .{ .text = frame.formatText("{s} — {s}", .{ tool.name[0..tool.name_len], tool.description[0..tool.description_len] }), .size = t.type_scale.body, .color = t.colors.text },
-            .wrap = true,
+/// How many lines a document box has to be tall: one per line, up to a page's worth.
+fn jsonLines(text: []const u8) usize {
+    var lines: usize = 1;
+    for (text) |byte| {
+        if (byte == '\n') lines += 1;
+    }
+    return @min(lines, 40);
+}
+
+/// One chip per model in the pane's own list: it fills the field, so Save stays the one commit.
+fn modelPickChips(scope: *Scope) void {
+    const vm = scope.vm;
+    const t = vm.theme;
+    // By pointer: the label's bytes must outlive the frame, and a loop copy on this stack dies first.
+    for (vm.settings.modelsView(), 0..) |*model, index| {
+        vm.settings_model_ctxs[index] = .{ .vm = vm, .index = index };
+        const active = std.mem.eql(u8, model.text(), vm.settings.modelText());
+        button(.{
+            .id = .{ .indexed = .{ .prefix = "app.settings.model", .index = @intCast(index) } },
+            .label = .{
+                .text = model.text(),
+                .size = t.type_scale.caption,
+                .color = if (active) t.colors.on_primary else t.colors.text,
+            },
+            .bg = if (active) t.colors.primary else t.colors.surface,
+            .hover_bg = if (active) t.colors.primary_hover else t.colors.hover,
+            .radius = props.Radius.all(10),
+            .pad = props.Pad.axes(3, 10),
+            .on_click = .{ .f = onPickModel, .ctx = &vm.settings_model_ctxs[index] },
         });
     }
 }
@@ -310,6 +416,15 @@ fn jsonButtons(scope: *Scope) void {
         .on_click = .{ .f = onApplyJson, .ctx = scope.vm },
     });
     button(.{
+        .id = .{ .text = "app.settings.format_json" },
+        .label = .{ .text = "Format", .size = t.type_scale.label, .color = t.colors.text },
+        .bg = t.colors.surface,
+        .hover_bg = t.colors.hover,
+        .radius = props.Radius.all(6),
+        .pad = props.Pad.axes(5, 12),
+        .on_click = .{ .f = onFormatJson, .ctx = scope.vm },
+    });
+    button(.{
         .id = .{ .text = "app.settings.copy_json" },
         .label = .{ .text = "Copy", .size = t.type_scale.label, .color = t.colors.text },
         .bg = t.colors.surface,
@@ -318,6 +433,21 @@ fn jsonButtons(scope: *Scope) void {
         .pad = props.Pad.axes(5, 12),
         .on_click = .{ .f = onCopyJson, .ctx = scope.vm },
     });
+}
+
+fn onFormatJson(raw: ?*anyopaque) void {
+    const vm: *ViewModel = @ptrCast(@alignCast(raw.?));
+    vm.formatJson();
+}
+
+fn onReloadSettings(raw: ?*anyopaque) void {
+    const vm: *ViewModel = @ptrCast(@alignCast(raw.?));
+    vm.reloadSettings();
+}
+
+fn onPickModel(raw: ?*anyopaque) void {
+    const ctx: *ViewModel.ModelPickCtx = @ptrCast(@alignCast(raw.?));
+    ctx.vm.pickModel(ctx.index);
 }
 
 fn onApplyJson(raw: ?*anyopaque) void {
@@ -340,7 +470,7 @@ fn providerButton(scope: *Scope, kind: view_model.Provider, click: *const fn (?*
     const t = scope.vm.theme;
     const active = scope.vm.settings.provider == kind;
     button(.{
-        .id = .{ .text = @tagName(kind) },
+        .id = .{ .text = frame.formatText("app.settings.{s}", .{@tagName(kind)}) },
         .label = .{ .text = @tagName(kind), .size = t.type_scale.label, .color = if (active) t.colors.on_primary else t.colors.text },
         .bg = if (active) t.colors.primary else t.colors.surface,
         .hover_bg = if (active) t.colors.primary_hover else t.colors.hover,
@@ -486,6 +616,18 @@ fn transcript(scope: *Scope) void {
 fn transcriptChildren(scope: *Scope) void {
     const vm = scope.vm;
     const t = vm.theme;
+    if (vm.isLoading() and vm.linesView().len == 0) {
+        // The chat is known from its row and the transcript is on its way: say which one, not "empty".
+        label(.{
+            .label = .{
+                .text = frame.formatText("opening {s}…", .{if (vm.hasChat()) vm.showing_title else "the chat"}),
+                .size = t.type_scale.body,
+                .color = t.colors.text_dim,
+            },
+            .wrap = true,
+        });
+        return;
+    }
     if (vm.linesView().len == 0) {
         label(.{ .label = .{
             .text = if (vm.hasChat()) "No messages yet — say what you want done." else "Press New chat and pick the folder this chat works in.",

@@ -47,10 +47,17 @@ pub const Event = struct {
 pub const Reader = struct {
     ptr: *anyopaque,
     next_fn: *const fn (ptr: *anyopaque) ?Event,
+    /// Never blocks: makes the pending `next` give up soon. A socket read is woken by it.
+    cancel_fn: *const fn (ptr: *anyopaque) void,
+    /// Blocking teardown: joins whatever the reader owns. Called on the pump thread, never on a frame.
     close_fn: *const fn (ptr: *anyopaque) void,
 
     pub fn next(self: Reader) ?Event {
         return self.next_fn(self.ptr);
+    }
+
+    pub fn cancel(self: Reader) void {
+        self.cancel_fn(self.ptr);
     }
 
     pub fn close(self: Reader) void {
@@ -62,6 +69,8 @@ pub const Reader = struct {
 pub const Source = struct {
     ctx: ?*anyopaque = null,
     open_fn: *const fn (ctx: ?*anyopaque, allocator: std.mem.Allocator, io: std.Io, path: []const u8) ?Reader = openReal,
+    /// True when close waits on a network worker (the real curl stream): the frame then retires, never closes.
+    slow_close: bool = false,
 };
 
 /// One live stream: the reader thread, a small queue the frame drains, and the flag that stops it.
@@ -74,6 +83,10 @@ pub const Live = struct {
     thread: ?std.Thread = null,
     reader: ?Reader = null,
     stop: std.atomic.Value(bool) = .init(false),
+    /// The frame and the pump thread hold one each; whoever lets go last frees the stream.
+    owners: std.atomic.Value(u8) = .init(2),
+    /// Set by the first departure, so a second one cannot release a reference twice.
+    leaving: std.atomic.Value(bool) = .init(false),
     mutex: std.Io.Mutex = .init,
     queue: [24]Event = undefined,
     head: usize = 0,
@@ -94,19 +107,43 @@ pub const Live = struct {
         return self;
     }
 
-    /// Stops the reader, closes the socket and joins: safe to call from the frame loop.
-    pub fn close(self: *Live) void {
+    /// The frame's way out: a flag and a wake, never a join; the handle lets a test wait for the teardown.
+    pub fn retire(self: *Live) ?std.Thread {
+        if (self.leaving.swap(true, .acq_rel)) return null;
         self.stop.store(true, .release);
-        if (self.readerLocked()) |reader| reader.close();
-        if (self.thread) |handle| handle.join();
-        self.thread = null;
-        self.gpa.destroy(self);
+        self.cancelReader();
+        const handle = self.thread;
+        self.release();
+        return handle;
     }
 
-    fn readerLocked(self: *Live) ?Reader {
+    /// The blocking way out: for teardown, where waiting for the socket is what you want.
+    pub fn close(self: *Live) void {
+        if (self.leaving.swap(true, .acq_rel)) return;
+        self.stop.store(true, .release);
+        self.cancelReader();
+        if (self.thread) |handle| handle.join();
+        self.thread = null;
+        self.release();
+    }
+
+    /// Under the lock, so the pump cannot clear and close the reader between the check and the call.
+    fn cancelReader(self: *Live) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        return self.reader;
+        if (self.reader) |reader| reader.cancel();
+    }
+
+    fn takeReader(self: *Live) ?Reader {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const reader = self.reader;
+        self.reader = null;
+        return reader;
+    }
+
+    fn release(self: *Live) void {
+        if (self.owners.fetchSub(1, .acq_rel) == 1) self.gpa.destroy(self);
     }
 
     /// The next event, or null when the queue is empty. Never blocks: the frame loop calls it.
@@ -142,6 +179,7 @@ pub const Live = struct {
             var failed: Event = .{ .kind = .failed };
             failed.text_len = copy(failed.text[0..], "the backend would not open an event stream");
             self.push(failed);
+            self.release();
             return;
         };
         self.mutex.lockUncancelable(self.io);
@@ -152,6 +190,9 @@ pub const Live = struct {
             const event = reader.next() orelse break;
             self.push(event);
         }
+        // The slow half of a close (a join on the socket owner) happens here, off the frame loop.
+        if (self.takeReader()) |spent| spent.close();
+        self.release();
     }
 };
 
@@ -197,7 +238,8 @@ const RealReader = struct {
         return null;
     }
 
-    fn close(self: *RealReader) void {
+    /// A flag and a wake: a `next` that is parked gives up at once, and the socket is not waited on.
+    fn cancel(self: *RealReader) void {
         self.closed = true;
         self.stream.cancel();
     }
@@ -235,7 +277,7 @@ pub fn openReal(ctx: ?*anyopaque, allocator: std.mem.Allocator, io: std.Io, path
         return null;
     };
     self.scanner = kabelweb.client.StreamScanner.init(&self.stream, false);
-    return .{ .ptr = self, .next_fn = nextOf, .close_fn = closeOf };
+    return .{ .ptr = self, .next_fn = nextOf, .cancel_fn = cancelOf, .close_fn = closeOf };
 }
 
 fn nextOf(ptr: *anyopaque) ?Event {
@@ -243,9 +285,13 @@ fn nextOf(ptr: *anyopaque) ?Event {
     return self.next();
 }
 
+fn cancelOf(ptr: *anyopaque) void {
+    const self: *RealReader = @ptrCast(@alignCast(ptr));
+    self.cancel();
+}
+
 fn closeOf(ptr: *anyopaque) void {
     const self: *RealReader = @ptrCast(@alignCast(ptr));
-    self.close();
     self.deinit();
 }
 
@@ -300,7 +346,7 @@ pub const Script = struct {
     closed: bool = false,
 
     pub fn reader(self: *Script) Reader {
-        return .{ .ptr = self, .next_fn = nextOfScript, .close_fn = closeOfScript };
+        return .{ .ptr = self, .next_fn = nextOfScript, .cancel_fn = cancelOfScript, .close_fn = closeOfScript };
     }
 
     fn nextOfScript(ptr: *anyopaque) ?Event {
@@ -310,11 +356,49 @@ pub const Script = struct {
         return self.events[self.index];
     }
 
-    fn closeOfScript(ptr: *anyopaque) void {
+    fn cancelOfScript(ptr: *anyopaque) void {
         const self: *Script = @ptrCast(@alignCast(ptr));
         self.closed = true;
     }
+
+    fn closeOfScript(_: *anyopaque) void {}
 };
+
+/// A stream whose teardown is as slow as a socket's: `next` parks until cancelled, and closing waits.
+const SlowClose = struct {
+    parked: std.atomic.Value(bool) = .init(false),
+    woken: std.atomic.Value(bool) = .init(false),
+    released: std.atomic.Value(bool) = .init(false),
+    close_ms: i64 = 200,
+    io: std.Io = std.testing.io,
+
+    fn reader(self: *SlowClose) Reader {
+        return .{ .ptr = self, .next_fn = nextOfSlow, .cancel_fn = cancelOfSlow, .close_fn = closeOfSlow };
+    }
+
+    fn nextOfSlow(ptr: *anyopaque) ?Event {
+        const self: *SlowClose = @ptrCast(@alignCast(ptr));
+        self.parked.store(true, .release);
+        while (!self.woken.load(.acquire)) std.Io.sleep(self.io, .fromMilliseconds(1), .awake) catch {};
+        return null;
+    }
+
+    fn cancelOfSlow(ptr: *anyopaque) void {
+        const self: *SlowClose = @ptrCast(@alignCast(ptr));
+        self.woken.store(true, .release);
+    }
+
+    fn closeOfSlow(ptr: *anyopaque) void {
+        const self: *SlowClose = @ptrCast(@alignCast(ptr));
+        std.Io.sleep(self.io, .fromMilliseconds(self.close_ms), .awake) catch {};
+        self.released.store(true, .release);
+    }
+};
+
+fn openSlow(ctx: ?*anyopaque, _: std.mem.Allocator, _: std.Io, _: []const u8) ?Reader {
+    const slow: *SlowClose = @ptrCast(@alignCast(ctx.?));
+    return slow.reader();
+}
 
 test "a message frame carries its role, its text and the tool it asked for" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -373,4 +457,26 @@ test "a live stream drains what the script says, in order, and stops at its end"
 fn openScript(ctx: ?*anyopaque, _: std.mem.Allocator, _: std.Io, _: []const u8) ?Reader {
     const script: *Script = @ptrCast(@alignCast(ctx.?));
     return script.reader();
+}
+
+test "retiring a stream never waits for the socket its reader is closing" {
+    var slow = SlowClose{};
+    const source = Source{ .ctx = &slow, .open_fn = openSlow, .slow_close = true };
+    const live = try Live.open(std.testing.allocator, std.testing.io, source, "/api/sessions/s_1/events");
+
+    // The pump has to be parked in `next`, so the cancel is the only thing that can release it.
+    var spent: usize = 0;
+    while (!slow.parked.load(.acquire) and spent < 2_000) : (spent += 1) {
+        std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
+    }
+    try std.testing.expect(slow.parked.load(.acquire));
+
+    const before = std.Io.Timestamp.now(std.testing.io, .real).nanoseconds;
+    const handle = live.retire().?;
+    const after = std.Io.Timestamp.now(std.testing.io, .real).nanoseconds;
+
+    // Closing this reader takes 200 ms on the thread that owns the socket: the frame waited for none of it.
+    try std.testing.expect(@divTrunc(after - before, std.time.ns_per_ms) < 50);
+    handle.join();
+    try std.testing.expect(slow.released.load(.acquire));
 }

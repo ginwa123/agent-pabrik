@@ -10,8 +10,9 @@ Rules for anyone (human or agent) changing this window.
    of code ends a block. This includes `//!` and `///`.
 3. **No `.zig` file may exceed 2000 lines**, and this app aims for under 1000. Split the module instead.
 4. **MVVM is the law.** Only `view_model.zig` writes state. `view.zig` declares and raises intents and never
-   assigns a field (the one exception is `vm.field.value`, which is the input widget's own contract).
-   `app.zig` holds no widget code, and `main.zig` is the only `pub fn main`.
+   assigns a field — the one exception is the input widgets' own contract (`vm.field.value`, and the height a
+   multiline field needs for the lines it holds). `app.zig` holds no widget code, and `main.zig` is the only
+   `pub fn main`.
 5. **`api.zig`, `job.zig` and `wire.zig` are pure.** Nothing under them imports a widget, a window or a draw
    call, which is what lets every rule in them be tested without a display.
 6. **The backend is not this repo.** No endpoint is added here to make the UI easier; the UI talks to the
@@ -28,8 +29,9 @@ zig build zginlint:check   # the house style gate
 zig fmt --check build.zig src
 ```
 
-`zginlint` in the pinned revision reports `0 finding(s) in 0 file(s)` — it walks no files, here and in the
-sibling repos. Treat the gates above as the real ones and check the style rules by hand.
+`zginlint` in the pinned revision is inconsistent about walking the tree: a run that hits its cache reports
+`0 finding(s) in 0 file(s)`, and the next one enforces the comment rule over `src`. The Linux and Windows
+runners always walk, so a two-line comment block that passes here fails there — check the style rules by hand.
 
 ## Layout
 
@@ -39,7 +41,7 @@ src/api.zig              Transport / Client / Result — the one seam a test rep
 src/job.zig              Kind + Job: one request on the Io pool, one `finished` flag, one arena
 src/sse.zig              the SSE reader thread, the frame parser, and the queue the frame drains
 src/wire.zig             Session / Message / Transcript / Listing, plus `folderName` and `toolOutput`
-src/view_model.zig       chats + lines + draft + notice + selection + poll cadence
+src/view_model.zig       chats + lines + draft + notice + selection + the settings draft
 src/view.zig             sidebar, transcript, composer; ids `app.newchat`, `app.chat.N`, `app.send`
 src/app.zig              App: client, vm, theme; `content` is the window's root function
 src/main.zig             window + Host + pump + CLI
@@ -62,8 +64,15 @@ src/e2e_test.zig         the acceptance path against a stateful stub backend
   pushed event visible; without them the loop idles and the transcript never updates even though the
   bytes arrived. `tick()` drains the queue before it declares, so one frame is one batch of events.
 - **An SSE connection outlives the frame, so it owns its own thread.** `sse.Live` reads on a thread,
-  copies each event into fixed-size slots under a mutex, and `close()` sets the stop flag *and* calls
-  `cancel()` — a reader parked in `next()` only comes back when the socket is cancelled.
+  copies each event into fixed-size slots under a mutex, and `cancel()` sets the stop flag *and* wakes the
+  reader — a reader parked in `next()` only comes back when the socket is cancelled.
+- **The frame never *closes* a stream, it *retires* it.** Closing the real reader joins kabelweb's curl
+  worker, and that worker only samples `cancelled` when the next byte arrives, so a chat that has gone quiet
+  holds the join for as long as it likes (measured: 475 ms, and it is bounded by curl's own timeout, not by
+  anything this app controls). `Live.retire()` sets the flag, calls `cancel()` and returns at once, and the
+  pump thread — which is already running — finishes the teardown and frees the stream. `Live` is refcounted:
+  the frame and the pump each hold one reference, so whichever lets go first cannot free it under the other.
+  The test `retiring a stream never waits for the socket its reader is closing` pins this down.
 - **A widget's text must outlive the frame**, so never hand it a slice of a loop copy: `for (slice) |item|`
   copies, the copy dies at the end of the iteration, and the frame paints garbage glyphs. Iterate by
   pointer (`|*item|`) when the label points into the item.

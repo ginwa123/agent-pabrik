@@ -33,11 +33,16 @@ pub const Chat = struct {
     id: []const u8,
     title: []const u8,
     cwd: []const u8,
+    /// The model this chat asks, so its chip is right before the transcript has been read.
+    model: []const u8,
     messages: usize,
     updated_at: i64,
 };
 
 pub const Status = enum { connecting, idle, running, failed };
+
+/// What a settings message is telling the person: a hint, a confirmation, or something to fix.
+pub const NoticeKind = enum { info, ok, err };
 
 pub const Provider = enum { scripted, openai };
 
@@ -51,6 +56,11 @@ pub const settings_fields = [_]struct { id: []const u8, label: []const u8 }{
 /// What the settings pane holds: the values the backend reported, plus the draft the fields edit.
 pub const Settings = struct {
     open: bool = false,
+    /// A read is in flight: the pane says so instead of looking frozen.
+    loading: bool = false,
+    /// The form was edited since the last read, so it is not what the backend is running yet.
+    dirty: bool = false,
+    notice_kind: NoticeKind = .info,
     provider: Provider = .scripted,
     api_key_set: bool = false,
     model: [128:0]u8 = [_:0]u8{0} ** 128,
@@ -190,6 +200,8 @@ pub const ViewModel = struct {
     status: Status = .connecting,
     notice: [max_notice:0]u8 = [_:0]u8{0} ** max_notice,
     notice_len: usize = 0,
+    /// The transcript is being read: the pane names the chat it is opening instead of sitting blank.
+    loading: bool = false,
 
     /// The chat the user asked for, kept here because the sidebar is rebuilt under it.
     wanted_id: [max_id:0]u8 = [_:0]u8{0} ** max_id,
@@ -208,6 +220,7 @@ pub const ViewModel = struct {
     showing_model: [64:0]u8 = [_:0]u8{0} ** 64,
     showing_model_len: usize = 0,
     model_ctxs: [8]ModelCtx = undefined,
+    settings_model_ctxs: [8]ModelPickCtx = undefined,
 
     /// Where a folder the picker returned is kept until the create request is built.
     picked_cwd: [max_cwd:0]u8 = [_:0]u8{0} ** max_cwd,
@@ -238,6 +251,12 @@ pub const ViewModel = struct {
 
     /// A model chip's click, by index into the settings list.
     pub const ModelCtx = struct {
+        vm: *ViewModel,
+        index: usize,
+    };
+
+    /// A model chip inside the settings pane: it fills the form instead of switching a chat.
+    pub const ModelPickCtx = struct {
         vm: *ViewModel,
         index: usize,
     };
@@ -293,7 +312,7 @@ pub const ViewModel = struct {
             self.settings_boxes[index] = settingsField(entry.id, theme, &self.settings_ctxs[index]);
         }
         self.settings_json = settingsField("settings.json", theme, &self.settings_ctxs[0]);
-        self.settings_json.h = .{ .fixed = 132 };
+        self.settings_json.h = .{ .fixed = 180 };
         self.settings_json.multiline = true;
         self.settings_json.on_change = .{ .f = jsonChanged, .ctx = self };
         self.started = true;
@@ -320,6 +339,11 @@ pub const ViewModel = struct {
 
     pub fn hasChat(self: *const ViewModel) bool {
         return self.showing_title.len > 0;
+    }
+
+    /// The transcript is in flight: the pane says which chat it is opening rather than looking empty.
+    pub fn isLoading(self: *const ViewModel) bool {
+        return self.loading;
     }
 
     pub fn busy(self: *const ViewModel) bool {
@@ -409,11 +433,18 @@ pub const ViewModel = struct {
 
     pub fn select(self: *ViewModel, index: usize) void {
         if (index >= self.chats.len or index == self.selected) return;
+        const chat = self.chats[index];
         self.selected = index;
-        self.remember(self.chats[index].id);
+        self.remember(chat.id);
         self.running = false;
+        // The row already knows the chat, so its header and model are on screen this frame, not after the read.
         self.resetLines();
-        self.openSession(self.chats[index].id);
+        self.showing_title = chat.title;
+        self.showing_cwd = chat.cwd;
+        self.showing_model_len = putInto(self.showing_model[0..], chat.model);
+        self.loading = true;
+        self.status = .idle;
+        self.openSession(chat.id);
     }
 
     pub fn reload(self: *ViewModel) void {
@@ -468,7 +499,7 @@ pub const ViewModel = struct {
         pending.request = .{ .path = path };
         pending.start(self.transport);
         self.pump.set(true);
-        self.say("loading the chat…", .{});
+        self.loading = true;
     }
 
     // ---- the frame ----------------------------------------------------------------------------
@@ -578,13 +609,15 @@ pub const ViewModel = struct {
     }
 
     fn apply(self: *ViewModel, kind: job.Kind, answer: api.Result) void {
+        // Whatever the answer says, the transcript is no longer in flight.
+        if (kind == .show) self.loading = false;
         if (answer.failed) return self.fail(kind, answer);
         switch (kind) {
             .list => if (answer.ok()) self.readList(answer.body) else self.refuse(answer),
             .show => if (answer.ok()) self.readShow(answer.body) else self.refuse(answer),
             .create => if (answer.ok()) self.readCreated(answer.body) else self.refuse(answer),
             .settings => if (answer.ok()) {
-                self.readSettings(answer.body);
+                self.readSettings(answer.body, self.settings.dirty);
                 // The registry is the other half of what this pane shows.
                 const pending = self.beginJob(.tools) orelse return;
                 pending.request = .{ .path = "/api/tools" };
@@ -605,7 +638,8 @@ pub const ViewModel = struct {
     fn fail(self: *ViewModel, kind: job.Kind, answer: api.Result) void {
         self.running = false;
         if (isSettings(kind)) {
-            self.settings.notice_len = putInto(self.settings.notice[0..], answer.error_message);
+            self.settings.loading = false;
+            self.saySettings(.err, "{s}", .{answer.error_message});
             return;
         }
         self.status = .failed;
@@ -617,12 +651,15 @@ pub const ViewModel = struct {
     }
 
     fn settingsRefused(self: *ViewModel) void {
-        self.settings.notice_len = putInto(self.settings.notice[0..], "the backend refused that change");
+        self.settings.loading = false;
+        self.saySettings(.err, "the backend refused that change", .{});
     }
 
     fn settingsSaved(self: *ViewModel, body: []const u8) void {
-        self.readSettings(body);
-        self.settings.notice_len = putInto(self.settings.notice[0..], "saved — the next run uses it");
+        self.settings.dirty = false;
+        self.settings.notice_kind = .info;
+        self.readSettings(body, false);
+        self.saySettings(.ok, "saved — the next run uses it", .{});
     }
 
     fn refuse(self: *ViewModel, answer: api.Result) void {
@@ -655,6 +692,7 @@ pub const ViewModel = struct {
                 .id = session.id,
                 .title = if (session.title.len > 0) session.title else "untitled",
                 .cwd = session.cwd,
+                .model = session.model,
                 .messages = session.message_count,
                 .updated_at = session.updated_at,
             };
@@ -692,6 +730,7 @@ pub const ViewModel = struct {
             fresh.deinit();
             return;
         }
+        self.loading = false;
 
         // The backlog replaces the transcript; the stream opened below appends whatever happens next.
         self.closeStream();
@@ -759,10 +798,9 @@ pub const ViewModel = struct {
 
     // ---- settings -----------------------------------------------------------------------------
 
-    /// The Settings button: read what the backend says, then show the pane that edits it.
+    /// The Settings button: show the pane at once, then fill it with what the backend says.
     pub fn openSettings(self: *ViewModel) void {
         self.settings.open = true;
-        self.settings.notice_len = putInto(self.settings.notice[0..], "reading the backend's settings…");
         glinlandui.frame.setFocus(settings_fields[0].id);
         self.readBackendSettings();
     }
@@ -772,11 +810,41 @@ pub const ViewModel = struct {
         glinlandui.frame.setFocus(field_id);
     }
 
+    /// The message under the form: a hint, a confirmation, or the one thing to fix.
+    fn saySettings(self: *ViewModel, kind: NoticeKind, comptime fmt: []const u8, args: anytype) void {
+        const written = std.fmt.bufPrint(&self.settings.notice, fmt, args) catch "";
+        self.settings.notice_len = written.len;
+        self.settings.notice_kind = kind;
+    }
+
+    /// The provider toggle is a draft like any other field: it is not live until Save.
     pub fn chooseProvider(self: *ViewModel, provider: Provider) void {
+        if (self.settings.provider == provider) return;
         self.settings.provider = provider;
+        self.settings.dirty = true;
+    }
+
+    /// Throw the draft away and read the backend again: the way back from a half-edited form.
+    pub fn reloadSettings(self: *ViewModel) void {
+        self.settings.dirty = false;
+        self.readBackendSettings();
+    }
+
+    /// A model chip inside the pane fills the field, so Save stays the single commit.
+    pub fn fillModel(self: *ViewModel, name: []const u8) void {
+        self.settings.model_len = putInto(self.settings.model[0..], name);
+        self.settings.dirty = true;
+    }
+
+    /// The same, by index into the list the pane is showing.
+    pub fn pickModel(self: *ViewModel, index: usize) void {
+        const models = self.settings.modelsView();
+        if (index >= models.len) return;
+        self.fillModel(models[index].text());
     }
 
     fn readBackendSettings(self: *ViewModel) void {
+        self.settings.loading = true;
         if (self.work != null) {
             self.settings.refresh_pending = true;
             return;
@@ -785,40 +853,72 @@ pub const ViewModel = struct {
         pending.request = .{ .path = "/api/config" };
         pending.start(self.transport);
         self.pump.set(true);
+        self.saySettings(.info, "reading the backend's settings…", .{});
     }
 
-    /// Save is one PATCH built from the form: the backend installs it, and the pane shows what it accepted.
+    /// The step ceiling the form asks for, or null when it is not what the backend accepts.
+    fn stepsOrNull(self: *const ViewModel) ?usize {
+        const text = std.mem.trim(u8, self.settings.stepsText(), " \t");
+        if (text.len == 0) return null;
+        const steps = std.fmt.parseInt(usize, text, 10) catch return null;
+        return if (steps >= 1 and steps <= 64) steps else null;
+    }
+
+    fn endpointOk(self: *const ViewModel) bool {
+        // `scripted` answers offline and needs no endpoint at all; a real provider needs one to dial.
+        if (self.settings.provider == .scripted) return true;
+        const base = std.mem.trim(u8, self.settings.baseText(), " \t");
+        return std.mem.startsWith(u8, base, "http://") or std.mem.startsWith(u8, base, "https://");
+    }
+
+    /// Save is one PATCH built from the form, and a form the backend would refuse is refused here first.
     pub fn saveSettings(self: *ViewModel) void {
         if (self.work != null) return;
-        if (self.settings.modelText().len == 0) {
-            self.settings.notice_len = putInto(self.settings.notice[0..], "a model name is required");
-            return;
-        }
+        const model = std.mem.trim(u8, self.settings.modelText(), " \t");
+        if (model.len == 0) return self.saySettings(.err, "a model name is required", .{});
+        const steps = self.stepsOrNull() orelse
+            return self.saySettings(.err, "max steps is a whole number from 1 to 64", .{});
+        if (!self.endpointOk()) return self.saySettings(.err, "the endpoint must start with http:// or https://", .{});
         var patch: wire.Patch = .{
             .provider = @tagName(self.settings.provider),
-            .model = self.settings.modelText(),
-            .base_url = self.settings.baseText(),
-            .max_steps = std.fmt.parseInt(usize, self.settings.stepsText(), 10) catch 8,
+            .model = model,
+            .base_url = std.mem.trim(u8, self.settings.baseText(), " \t"),
+            .max_steps = steps,
         };
-        if (self.settings.keyText().len > 0) patch.api_key = self.settings.keyText();
+        const key = std.mem.trim(u8, self.settings.keyText(), " \t");
+        if (key.len > 0) patch.api_key = key;
         self.sendPatch(patch);
     }
 
     /// The other way in: the JSON box is parsed as it stands, so a pasted document is a change.
     pub fn applyJson(self: *ViewModel) void {
         if (self.work != null) return;
-        const text = self.settings.jsonText();
-        if (text.len == 0) {
-            self.settings.notice_len = putInto(self.settings.notice[0..], "the JSON box is empty");
-            return;
-        }
+        const text = std.mem.trim(u8, self.settings.jsonText(), " \t\r\n");
+        if (text.len == 0) return self.saySettings(.err, "the JSON box is empty", .{});
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
-        const read = wire.patch(arena.allocator(), text) catch {
-            self.settings.notice_len = putInto(self.settings.notice[0..], "that is not a JSON settings object");
-            return;
-        };
+        const read = wire.patch(arena.allocator(), text) catch
+            return self.saySettings(.err, "that is not a JSON settings object", .{});
+        if (read.model) |model| {
+            if (std.mem.trim(u8, model, " \t").len == 0) return self.saySettings(.err, "the model in that document is empty", .{});
+        }
+        // The document is the change being committed, so it is no longer a pending edit.
+        self.settings.dirty = false;
         self.sendPatch(read);
+    }
+
+    /// Pretty-print the document in the box, so a one-line paste becomes something a person can read.
+    pub fn formatJson(self: *ViewModel) void {
+        const text = std.mem.trim(u8, self.settings.jsonText(), " \t\r\n");
+        if (text.len == 0) return self.saySettings(.err, "the JSON box is empty", .{});
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const read = wire.patch(arena.allocator(), text) catch
+            return self.saySettings(.err, "that is not a JSON settings object", .{});
+        const written = wire.patchText(arena.allocator(), read) catch
+            return self.saySettings(.err, "the document could not be written back", .{});
+        self.settings.json_len = putInto(self.settings.json[0..], written);
+        self.saySettings(.ok, "formatted the document", .{});
     }
 
     /// Copy the document out, so it can be pasted into a file or another window.
@@ -826,7 +926,7 @@ pub const ViewModel = struct {
         const text = self.settings.jsonText();
         if (text.len == 0) return;
         glinlandui.clipboard.write(text);
-        self.settings.notice_len = putInto(self.settings.notice[0..], "copied the settings JSON");
+        self.saySettings(.ok, "copied the settings JSON", .{});
     }
 
     fn sendPatch(self: *ViewModel, patch: wire.Patch) void {
@@ -838,7 +938,7 @@ pub const ViewModel = struct {
         pending.request = .{ .method = "PATCH", .path = "/api/config", .body = body };
         pending.start(self.transport);
         self.pump.set(true);
-        self.settings.notice_len = putInto(self.settings.notice[0..], "saving…");
+        self.saySettings(.info, "saving…", .{});
     }
 
     /// This chat only: the next run asks the new model, every other chat keeps its own.
@@ -879,11 +979,14 @@ pub const ViewModel = struct {
             .api_key => self.settings.api_key_len = putInto(self.settings.api_key[0..], text),
             .max_steps => self.settings.max_steps_len = putInto(self.settings.max_steps[0..], text),
         }
+        self.settings.dirty = true;
     }
 
-    fn readSettings(self: *ViewModel, body: []const u8) void {
+    /// Fill the pane from the backend. `keep_form` is for a read that lands while someone is typing.
+    fn readSettings(self: *ViewModel, body: []const u8, keep_form: bool) void {
         const read = wire.settings(self.gpa, body) catch {
-            self.settings.notice_len = putInto(self.settings.notice[0..], "the settings came back in a shape this app does not know");
+            self.settings.loading = false;
+            self.saySettings(.err, "the settings came back in a shape this app does not know", .{});
             return;
         };
         defer self.gpa.free(read.provider);
@@ -896,23 +999,37 @@ pub const ViewModel = struct {
             self.gpa.free(read.models);
         }
 
-        self.settings.provider = std.meta.stringToEnum(Provider, read.provider) orelse .scripted;
-        self.settings.model_len = putInto(self.settings.model[0..], read.model);
-        self.settings.base_url_len = putInto(self.settings.base_url[0..], read.base_url);
+        if (!keep_form) {
+            self.settings.provider = std.meta.stringToEnum(Provider, read.provider) orelse .scripted;
+            self.settings.model_len = putInto(self.settings.model[0..], read.model);
+            self.settings.base_url_len = putInto(self.settings.base_url[0..], read.base_url);
+            var steps: [16]u8 = undefined;
+            const written = std.fmt.bufPrint(&steps, "{d}", .{read.max_steps}) catch "";
+            self.settings.max_steps_len = putInto(self.settings.max_steps[0..], written);
+            self.settings.dirty = false;
+        }
+        self.settings.loading = false;
         self.settings.api_key_set = read.api_key_set;
-        var steps: [16]u8 = undefined;
-        const written = std.fmt.bufPrint(&steps, "{d}", .{read.max_steps}) catch "";
-        self.settings.max_steps_len = putInto(self.settings.max_steps[0..], written);
         self.settings.model_count = @min(read.models.len, self.settings.models.len);
         for (read.models[0..self.settings.model_count], 0..) |name, index| {
             self.settings.models[index].name_len = putInto(self.settings.models[index].name[0..], name);
         }
-        var document: [1536]u8 = undefined;
-        self.settings.json_len = putInto(self.settings.json[0..], wire.settingsText(&document, read, read.models));
+        self.settings.json_len = self.documentOf(read);
         self.settings.mcp_http_len = putInto(self.settings.mcp_http[0..], read.mcp.http);
         self.settings.mcp_stdio_len = putInto(self.settings.mcp_stdio[0..], read.mcp.stdio);
+        // The key itself is never sent back, so the field starts empty every time.
         self.settings.api_key_len = 0;
-        self.settings.notice_len = putInto(self.settings.notice[0..], if (read.api_key_set) "the key is set (write a new one to replace it)" else "no key is set");
+        if (self.settings.notice_kind != .err) self.saySettings(.info, "this is what the backend is running", .{});
+    }
+
+    /// The JSON the box shows: pretty when it fits, and the one-line form when the pretty one does not.
+    fn documentOf(self: *ViewModel, read: wire.Settings) usize {
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const pretty = wire.settingsDocument(arena.allocator(), read, read.models, true) catch "";
+        if (pretty.len > 0 and pretty.len < self.settings.json.len) return putInto(self.settings.json[0..], pretty);
+        var one_line: [2048]u8 = undefined;
+        return putInto(self.settings.json[0..], wire.settingsText(&one_line, read, read.models));
     }
 
     fn readTools(self: *ViewModel, body: []const u8) void {
@@ -972,8 +1089,15 @@ pub const ViewModel = struct {
         self.showing_cwd = "";
     }
 
+    /// Let go of the open chat's stream without waiting: a real socket's teardown can take as long as it likes.
     fn closeStream(self: *ViewModel) void {
-        if (self.live) |live| live.close();
+        if (self.live) |live| {
+            if (self.source.slow_close) {
+                _ = live.retire();
+            } else {
+                live.close();
+            }
+        }
         self.live = null;
     }
 };
@@ -1019,6 +1143,7 @@ fn settingsField(id: []const u8, theme: glinlandui.theme.Theme, ctx: *ViewModel.
 fn jsonChanged(raw: ?*anyopaque, text: []const u8) void {
     const self: *ViewModel = @ptrCast(@alignCast(raw.?));
     self.settings.json_len = putInto(self.settings.json[0..], text);
+    self.settings.dirty = true;
 }
 
 fn settingsChanged(raw: ?*anyopaque, text: []const u8) void {

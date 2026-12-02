@@ -36,7 +36,8 @@ pub const App = struct {
             self.client = api.Client.init(gpa, options.base_url);
             if (self.client) |*client| {
                 transport = client.transport();
-                source = .{ .ctx = client, .open_fn = sse.openReal };
+                // A real stream's close joins a libcurl worker, so the frame only ever retires it.
+                source = .{ .ctx = client, .open_fn = sse.openReal, .slow_close = true };
             }
         }
         self.vm = try view_model.ViewModel.init(gpa, io, transport.?, options.dialogs, source);

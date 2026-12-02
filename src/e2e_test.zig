@@ -37,6 +37,11 @@ const Stub = struct {
     script_len: usize = 0,
     waited: usize = 0,
     events: [8]sse.Event = undefined,
+    /// A second chat, so a switch has somewhere to go: older, another folder, another model.
+    two: bool = false,
+    alt_id: []const u8 = "s_2",
+    alt_title: []const u8 = "other-project",
+    alt_cwd: []const u8 = "/tmp/other-project",
 
     fn send(ctx: ?*anyopaque, arena: std.mem.Allocator, request: api.Request) api.Result {
         const self: *Stub = @ptrCast(@alignCast(ctx.?));
@@ -54,7 +59,7 @@ const Stub = struct {
         if (std.mem.startsWith(u8, request.path, "/api/sessions/")) {
             if (std.mem.endsWith(u8, request.path, "/messages")) return self.post(arena, request.body);
             if (std.mem.eql(u8, request.method, "PATCH")) return self.switchModel(arena, request.body);
-            return self.show(arena);
+            return self.show(arena, request.path);
         }
         return .{ .status = 404, .body = "{\"detail\":\"no such route\"}" };
     }
@@ -120,6 +125,20 @@ const Stub = struct {
 
     fn list(self: *Stub, arena: std.mem.Allocator) api.Result {
         if (self.created == 0) return .{ .status = 200, .body = "{\"sessions\":[]}" };
+        if (self.two) {
+            const body = std.fmt.allocPrint(
+                arena,
+                "{{\"sessions\":[" ++
+                    "{{\"id\":\"{s}\",\"title\":\"{s}\",\"model\":\"gpt-4o-mini\",\"cwd\":\"{s}\",\"created_at\":1,\"updated_at\":{d},\"message_count\":{d}}}," ++
+                    "{{\"id\":\"{s}\",\"title\":\"{s}\",\"model\":\"gpt-5\",\"cwd\":\"{s}\",\"created_at\":1,\"updated_at\":{d},\"message_count\":2}}" ++
+                    "]}}",
+                .{
+                    self.id,     self.titleText(), self.cwdText(), wallNow(),          self.index,
+                    self.alt_id, self.alt_title,   self.alt_cwd,   wallNow() - 60_000,
+                },
+            ) catch return .{ .status = 500 };
+            return .{ .status = 200, .body = body };
+        }
         const body = std.fmt.allocPrint(
             arena,
             "{{\"sessions\":[{{\"id\":\"{s}\",\"title\":\"{s}\",\"cwd\":\"{s}\",\"created_at\":1,\"updated_at\":{d},\"message_count\":{d}}}]}}",
@@ -158,8 +177,20 @@ const Stub = struct {
         ) catch "";
     }
 
-    /// The backlog: empty, because everything this test sees arrives on the stream.
-    fn show(self: *Stub, arena: std.mem.Allocator) api.Result {
+    /// A chat's own backlog: the first is empty (its turns arrive on the stream), the second has history.
+    fn show(self: *Stub, arena: std.mem.Allocator, path: []const u8) api.Result {
+        if (self.two and std.mem.indexOf(u8, path, self.alt_id) != null) {
+            const body = std.fmt.allocPrint(
+                arena,
+                "{{\"session\":{{\"id\":\"{s}\",\"title\":\"{s}\",\"model\":\"gpt-5\",\"provider\":\"scripted\",\"cwd\":\"{s}\",\"created_at\":1,\"updated_at\":{d},\"message_count\":2}}," ++
+                    "\"messages\":[" ++
+                    "{{\"role\":\"user\",\"content\":\"what is here\",\"tool_calls\":[],\"tool_call_id\":\"\",\"at_ms\":1}}," ++
+                    "{{\"role\":\"assistant\",\"content\":\"the other chat's answer\",\"tool_calls\":[],\"tool_call_id\":\"\",\"at_ms\":2}}" ++
+                    "]}}",
+                .{ self.alt_id, self.alt_title, self.alt_cwd, wallNow() },
+            ) catch return .{ .status = 500 };
+            return .{ .status = 200, .body = body };
+        }
         const body = std.fmt.allocPrint(arena, "{{\"session\":{s},\"messages\":[]}}", .{self.sessionJson(arena)}) catch
             return .{ .status = 500 };
         return .{ .status = 200, .body = body };
@@ -261,8 +292,10 @@ fn boot(stub: *Stub) !Booted {
 fn openStub(ctx: ?*anyopaque, _: std.mem.Allocator, _: std.Io, _: []const u8) ?sse.Reader {
     const stub: *Stub = @ptrCast(@alignCast(ctx.?));
     stub.opens += 1;
-    return .{ .ptr = stub, .next_fn = stubNext, .close_fn = stubClose };
+    return .{ .ptr = stub, .next_fn = stubNext, .cancel_fn = stubClose, .close_fn = quietClose };
 }
+
+fn quietClose(_: *anyopaque) void {}
 
 fn stubNext(ptr: *anyopaque) ?sse.Event {
     const stub: *Stub = @ptrCast(@alignCast(ptr));
@@ -380,10 +413,11 @@ test "settings shows what the backend uses, and saving sends the change" {
     try booted.driver.click("app.settings");
     try settle(booted.app, &booted.driver);
 
-    // The pane reports the backend's own values, its MCP entry point and its tool registry.
+    // The pane reports the backend's own values, its MCP entry points and its tool registry.
     try std.testing.expect(booted.app.vm.settings.open);
     try std.testing.expect(booted.driver.hasText("gpt-4o-mini"));
-    try std.testing.expect(booted.driver.hasText("http://127.0.0.1:8791/mcp"));
+    try std.testing.expect(booted.driver.hasText("HTTP   http://127.0.0.1:8791/mcp"));
+    try std.testing.expect(booted.driver.hasText("stdio   agent-pabrik mcp"));
     try std.testing.expect(booted.driver.hasText("command — run one shell command"));
 
     // The key field is write-only, so it starts empty and what is typed there is what is sent.
@@ -410,9 +444,15 @@ test "the settings JSON can be applied, and a model chip switches only this chat
     try booted.driver.click("app.settings");
     try settle(booted.app, &booted.driver);
 
-    // The box holds the whole document, so it can be copied out and pasted back.
-    try std.testing.expect(booted.driver.hasText("{\"provider\":\"scripted\",\"model\":\"gpt-4o-mini\",\"base_url\":\"https://api.openai.com/v1\",\"max_steps\":8,\"shell_timeout_sec\":30,\"models\":[\"gpt-4o-mini\",\"gpt-5\"]}"));
+    // The box holds the whole document, indented so it can be read — and pasted back.
+    const document = booted.app.vm.settings.jsonText();
+    try std.testing.expect(std.mem.indexOf(u8, document, "\"provider\": \"scripted\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, document, "\"gpt-5\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, document, "\n") != null);
 
+    // The JSON section lives at the bottom of the pane, so the form is scrolled to it first.
+    glinlandui.components.scroll.scrollBy("app.settings.form", 0, 4_000);
+    booted.driver.frame();
     try booted.driver.click("app.settings.apply_json");
     try settle(booted.app, &booted.driver);
     try std.testing.expectEqual(@as(usize, 1), stub.patches);
@@ -428,6 +468,61 @@ test "the settings JSON can be applied, and a model chip switches only this chat
     try booted.driver.click("app.model.1");
     try settle(booted.app, &booted.driver);
     try std.testing.expectEqualStrings("gpt-5", booted.app.vm.showingModel());
+}
+
+test "picking another chat names it at once and swaps the transcript when it lands" {
+    var stub = Stub{ .two = true };
+    stub.title_len = copyText(stub.title[0..], "demo-project");
+    stub.cwd_len = copyText(stub.cwd[0..], picked_folder);
+    stub.created = 1;
+    var booted = try boot(&stub);
+    defer booted.driver.deinit();
+    defer booted.app.deinit();
+    try settle(booted.app, &booted.driver);
+
+    try std.testing.expectEqual(@as(usize, 2), booted.app.vm.chats.len);
+    try std.testing.expectEqualStrings("demo-project", booted.app.vm.showing_title);
+
+    // The row already knows the chat, so the header is right in the frame after the click, chip included.
+    try booted.driver.click("app.chat.1");
+    booted.driver.frame();
+    try std.testing.expect(booted.driver.hasText("other-project"));
+    try std.testing.expect(!booted.driver.hasText("No chat open"));
+    try std.testing.expectEqualStrings("gpt-5", booted.app.vm.showingModel());
+
+    // The transcript follows when the read lands, and the event stream moved with the chat.
+    try settle(booted.app, &booted.driver);
+    try std.testing.expect(!booted.app.vm.isLoading());
+    try std.testing.expect(booted.driver.hasText("the other chat's answer"));
+    try std.testing.expectEqual(@as(usize, 2), stub.opens);
+}
+
+test "a settings form the backend would refuse is refused in the pane, and Revert undoes a draft" {
+    var stub = Stub{};
+    var booted = try boot(&stub);
+    defer booted.driver.deinit();
+    defer booted.app.deinit();
+    try settle(booted.app, &booted.driver);
+
+    try booted.driver.click("app.settings");
+    try settle(booted.app, &booted.driver);
+    try std.testing.expect(!booted.app.vm.settings.dirty);
+
+    // Something the backend would answer 422 to is caught here, and nothing is sent.
+    try booted.driver.click("settings.max_steps");
+    try booted.driver.typeText("x");
+    try std.testing.expect(booted.app.vm.settings.dirty);
+    try booted.driver.click("app.settings.save");
+    try settle(booted.app, &booted.driver);
+
+    try std.testing.expectEqual(@as(usize, 0), stub.patches);
+    try std.testing.expect(std.mem.indexOf(u8, booted.app.vm.settings.noticeText(), "max steps") != null);
+
+    // Revert throws the draft away and shows the backend's own value again.
+    try booted.driver.click("app.settings.reload");
+    try settle(booted.app, &booted.driver);
+    try std.testing.expectEqualStrings("8", booted.app.vm.settings.stepsText());
+    try std.testing.expect(!booted.app.vm.settings.dirty);
 }
 
 test "a backend that is not there says so, and the field is not stuck" {
