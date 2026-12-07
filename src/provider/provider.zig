@@ -4,8 +4,9 @@ const tool = @import("../agent/tool.zig");
 
 pub const system_prompt =
     "You are a coding agent running on a developer's machine. " ++
-    "You can run shell commands with the command tool. " ++
-    "Work in small steps: run one command, read its output, then decide what to do next. " ++
+    "You can run shell commands with the command tool; read, write, edit and delete files with read_file, write_file, text_replace and remove_file; and keep a task plan with update_plan and get_plan. " ++
+    "Work in small steps: act, read the result, then decide what to do next. " ++
+    "For any task that needs more than a couple of steps, write a plan with update_plan before you start and keep it current after each finished step: the plan is shown to you again before every step and outlives the transcript, so it is where your progress is safe. " ++
     "When the task is finished, answer in plain prose with no tool call.";
 
 pub const Request = struct {
@@ -66,4 +67,9 @@ pub const Failure = error{NoApiKey} || std.Io.Writer.Error || anyerror;
 test "the default system prompt tells the model about the command tool" {
     try std.testing.expect(std.mem.indexOf(u8, system_prompt, "command") != null);
     try std.testing.expect(std.mem.indexOf(u8, system_prompt, "shell") != null);
+}
+
+test "the default system prompt asks for a plan on work that spans steps" {
+    try std.testing.expect(std.mem.indexOf(u8, system_prompt, "update_plan") != null);
+    try std.testing.expect(std.mem.indexOf(u8, system_prompt, "outlives the transcript") != null);
 }

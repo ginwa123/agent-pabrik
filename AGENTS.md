@@ -98,13 +98,13 @@ ui/src/e2e_test.zig       the acceptance path, headless
 ```sh
 zig build                        # the server (no window toolchain needed)
 zig build ui                     # the window, into zig-out/bin/agent-pabrik-ui
-zig build test --summary all     # everything: 190 server + 80 window tests, prints "N/N tests passed"
+zig build test --summary all     # everything: 191 server + 80 window tests, prints "N/N tests passed"
 zig build test:backend           # the server alone
 zig build test:ui                # the window alone, unit suite + headless E2E
 zig build zginlint:check         # prints "0 finding(s) in 57 file(s)"
 ```
 
-Thresholds to expect: **190 server tests, 80 window tests, 270 in `zig build test`**, and the lint count is the
+Thresholds to expect: **191 server tests, 80 window tests, 271 in `zig build test`**, and the lint count is the
 number of files both trees hold (`src` 41, `ui` 15, plus `build.zig`). If the count drops, something stopped being
 linted — that is a failure even when it says `0 finding(s)`.
 

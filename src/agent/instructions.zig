@@ -42,7 +42,11 @@ pub fn workingDirectory(allocator: std.mem.Allocator, io: std.Io, cwd: []const u
 pub fn withPlan(allocator: std.mem.Allocator, base: []const u8, plan: []const u8) ![]u8 {
     const trimmed = std.mem.trim(u8, plan, " \t\r\n");
     if (trimmed.len == 0) return allocator.dupe(u8, base);
-    return std.fmt.allocPrint(allocator, "{s}\n\n## Current Plan\n\n{s}\n", .{ base, trimmed });
+    return std.fmt.allocPrint(
+        allocator,
+        "{s}\n\n## Current Plan\n\n{s}\n\nKeep this plan current with update_plan as you finish each step: it is what a resumed or compacted run reads.\n",
+        .{ base, trimmed },
+    );
 }
 
 /// The rule files found in `directory`, concatenated in `file_names` order under one budget; empty when there is none.
@@ -189,6 +193,8 @@ test "a plan is appended under the prompt, and no plan leaves the prompt alone" 
     defer std.testing.allocator.free(planned);
     try std.testing.expect(std.mem.startsWith(u8, planned, base));
     try std.testing.expect(std.mem.indexOf(u8, planned, "## Current Plan") != null);
-    // The plan's own leading and trailing blank lines would only pad the prompt.
-    try std.testing.expect(std.mem.endsWith(u8, planned, "- [ ] ship it\n"));
+    // The plan keeps its own bytes, and the block says what to do with it.
+    try std.testing.expect(std.mem.indexOf(u8, planned, "- [ ] ship it") != null);
+    try std.testing.expect(std.mem.indexOf(u8, planned, "update_plan as you finish each step") != null);
+    try std.testing.expect(std.mem.indexOf(u8, planned, "compacted run reads") != null);
 }

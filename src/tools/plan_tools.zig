@@ -11,7 +11,7 @@ pub const GetPlan = struct {
     store: *store_mod.Store,
 
     pub const name = "get_plan";
-    pub const description = "Fetch this session's task plan as markdown. The plan is also re-injected into your system prompt before every step, so call this to verify it explicitly: before flipping a checkbox with update_plan, or after a compaction. Answers {\"empty\":true} when no plan exists yet.";
+    pub const description = "Fetch this session's task plan as markdown. The plan is also re-injected into your system prompt before every step, so call this to verify it explicitly: before a text-replace edit with update_plan, after a compaction, or when you resume work you did not just do. Answers {\"empty\":true} when no plan exists yet — write one with update_plan when the task needs more than a couple of steps.";
     pub const parameters =
         \\{"type":"object","properties":{},"required":[]}
     ;
@@ -43,10 +43,37 @@ pub const UpdatePlan = struct {
 
     pub const name = "update_plan";
     pub const description =
-        \\`update_plan` writes this session's markdown task plan — a `- [ ]` (todo) / `- [x]` (done) checklist. Two modes; use ONE per call.
-        \\Mode 1, full rewrite: `content` is the COMPLETE plan and REPLACES the old one. Always resend every finished item, or that progress is lost.
-        \\Mode 2, text replace: `old_text` must appear exactly once in the current plan; `new_text` replaces it (an empty string deletes it). `replace_all` replaces every occurrence. Read the plan with get_plan first so `old_text` matches byte for byte.
-        \\Write the plan before non-trivial work, and flip one checkbox with mode 2 after each step. The plan is re-injected into your prompt every step, so it is the one place your progress survives a compaction.
+        \\`update_plan` writes this session's task plan — plain markdown with a `- [ ]` (todo) / `- [x]` (done) checklist. It has TWO modes; use ONE per call.
+        \\
+        \\Mode 1, full rewrite: pass `content`, the COMPLETE plan. It REPLACES the old one, so resend every finished item or that progress is lost.
+        \\Mode 2, text replace: pass `old_text` and `new_text`. `old_text` must match the current plan exactly once; `replace_all` replaces every occurrence; an empty `new_text` deletes the match. Read the plan with get_plan first so the match is exact.
+        \\
+        \\## When to call
+        \\- Before non-trivial work — three or more steps, more than one file, anything that may outlast this turn: write the full plan first.
+        \\- Immediately after finishing each item: flip its checkbox with mode 2. Do not batch completions, and do not wait for the end of the task.
+        \\- When something changes the approach — a discovery, a dead end, a new requirement: record it under Findings right away.
+        \\- Before a long or risky step — a refactor, a migration, a wide test run: checkpoint the plan first.
+        \\
+        \\## Why it matters
+        \\The plan is the SOURCE OF TRUTH for this session's progress. It is re-injected into your system prompt before every step, and it is kept when older transcript turns are dropped, so a resumed or compacted run reads the plan to know where it stands. If the plan and the conversation disagree, trust the plan. Write it as if the next reader has no memory of this conversation.
+        \\
+        \\## What a good plan holds
+        \\- Goal: what done means, in one to three sentences, in the person's own words where they matter.
+        \\- Constraints & Decisions: rules to follow and choices already made, with the reason, so they are not re-decided.
+        \\- Steps: an ordered checklist; each item concrete — a file, a function, a command.
+        \\- Current Focus: the one step in progress and the exact next action. This is what a resumed run reads first.
+        \\- Findings & State: paths, ids, values, commands that work, dead ends and why they failed.
+        \\- Files Touched: one line per file.
+        \\- Blockers & Open Questions: anything unresolved.
+        \\
+        \\## Rules
+        \\- Never delete or reword a `- [x]` item; it is the record of what is done. Add steps instead of renumbering.
+        \\- Mark an item `[x]` only when it is verified — a build, a test, inspected output. Otherwise leave it open and say under Current Focus what remains.
+        \\- A step that turned out wrong stays visible, struck through with the reason: `- [x] ~~step~~ (skipped: why)`.
+        \\- Keep it dense: exact paths, names and commands, no filler, no pasted logs.
+        \\- To close a finished plan, rewrite it with a final `# Plan complete` line and a two-sentence outcome.
+        \\
+        \\`content` is 1 byte to 256 KiB; an empty rewrite is rejected.
     ;
     pub const parameters =
         \\{"type":"object","properties":{"content":{"type":"string","description":"Mode 1: the complete markdown plan body, 1 byte to 256 KiB. Replaces the whole plan."},"old_text":{"type":"string","description":"Mode 2: the exact text to find in the current plan."},"new_text":{"type":"string","description":"Mode 2: the replacement text; empty deletes the match."},"replace_all":{"type":"boolean","description":"Mode 2: replace every occurrence instead of refusing an ambiguous match."}},"required":[]}
