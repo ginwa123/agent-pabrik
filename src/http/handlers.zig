@@ -9,6 +9,8 @@ const service_mod = @import("../session/service.zig");
 const mcp = @import("../mcp/server.zig");
 const config_mod = @import("../config.zig");
 const tool_mod = @import("../tools/command.zig");
+const tool_kind = @import("../agent/tool.zig");
+const catalog_tools = @import("../tools/catalog_tools.zig");
 
 const Context = kserver.HttpContext;
 const Request = kserver.HttpRequest;
@@ -39,20 +41,55 @@ pub fn listTools(_: Context, _: Request, res: Response) !Response {
     const app = attached orelse return problem.respond(res.allocator, 503, "Service Unavailable", "the app is not running");
     var out: std.Io.Writer.Allocating = .init(res.allocator);
     errdefer out.deinit();
-    try out.writer.writeAll("{\"tools\":[");
-    for (app.registry.tools, 0..) |entry, index| {
-        if (index > 0) try out.writer.writeAll(",");
-        const definition = entry.definition;
-        try out.writer.writeAll("{\"name\":");
-        try std.json.Stringify.value(definition.name, .{}, &out.writer);
-        try out.writer.writeAll(",\"description\":");
-        try std.json.Stringify.value(definition.description, .{}, &out.writer);
-        try out.writer.writeAll(",\"parameters\":");
-        try out.writer.writeAll(definition.parameters);
-        try out.writer.writeAll("}");
+    const writer = &out.writer;
+    try writer.writeAll("{\"tools\":[");
+    var written: usize = 0;
+    // The built-ins a run really carries: the shell, its process companion, the file, plan and memory tools.
+    var definitions: [app_mod.builtin_tools]tool_kind.Definition = undefined;
+    for (app_mod.builtinDefinitions(&definitions)) |definition| {
+        if (written > 0) try writer.writeAll(",");
+        try writeToolRow(writer, definition, "builtin", "");
+        written += 1;
     }
-    try out.writer.writeAll("]}");
+    // With a catalog the browsing tools are exposed too, so this listing is the surface a run really has.
+    if (!app.catalog.isEmpty()) {
+        for ([_]tool_kind.Definition{ catalog_tools.search_definition, catalog_tools.view_definition, catalog_tools.call_definition }) |definition| {
+            if (written > 0) try writer.writeAll(",");
+            try writeToolRow(writer, definition, "builtin", "");
+            written += 1;
+        }
+    }
+    // The catalog is what the agent may discover: every MCP tool this process could run, with its server.
+    for (app.catalog.entries) |entry| {
+        if (written > 0) try writer.writeAll(",");
+        try writeToolRow(writer, entry.tool.definition, "mcp", entry.server);
+        written += 1;
+    }
+    try writer.writeAll("],\"failed_servers\":[");
+    for (app.pool.failures.items, 0..) |failure, index| {
+        if (index > 0) try writer.writeAll(",");
+        try writer.writeAll("{\"name\":");
+        try std.json.Stringify.value(failure.server, .{}, writer);
+        try writer.writeAll(",\"reason\":");
+        try std.json.Stringify.value(failure.reason, .{}, writer);
+        try writer.writeAll("}");
+    }
+    try writer.writeAll("]}");
     return problem.json(res.allocator, try out.toOwnedSlice());
+}
+
+fn writeToolRow(writer: *std.Io.Writer, definition: tool_kind.Definition, kind: []const u8, server: []const u8) !void {
+    try writer.writeAll("{\"name\":");
+    try std.json.Stringify.value(definition.name, .{}, writer);
+    try writer.writeAll(",\"description\":");
+    try std.json.Stringify.value(definition.description, .{}, writer);
+    try writer.writeAll(",\"parameters\":");
+    try writer.writeAll(definition.parameters);
+    try writer.writeAll(",\"kind\":");
+    try std.json.Stringify.value(kind, .{}, writer);
+    try writer.writeAll(",\"server\":");
+    try std.json.Stringify.value(server, .{}, writer);
+    try writer.writeAll("}");
 }
 
 pub fn createSession(ctx: Context, req: Request, res: Response) !Response {
@@ -65,7 +102,7 @@ pub fn createSession(ctx: Context, req: Request, res: Response) !Response {
     const model = if (document) |value| json.fieldText(value, "model") else "";
     const session = app.sessions.create(title, cwd, model) catch
         return problem.respond(res.allocator, 500, "Internal Server Error", "the session could not be stored");
-    return problem.created(res.allocator, try sessionJson(res.allocator, session));
+    return problem.created(res.allocator, try sessionJson(res.allocator, session, false));
 }
 
 pub fn listSessions(_: Context, _: Request, res: Response) !Response {
@@ -94,7 +131,7 @@ pub fn showSession(ctx: Context, req: Request, res: Response) !Response {
     var out: std.Io.Writer.Allocating = .init(res.allocator);
     errdefer out.deinit();
     try out.writer.writeAll("{\"session\":");
-    const rendered = try sessionJson(res.allocator, session);
+    const rendered = try sessionJson(res.allocator, session, app.sessions.isRunning(id));
     try out.writer.writeAll(rendered);
     try out.writer.writeAll(",\"messages\":[");
     for (transcript, 0..) |entry, index| {
@@ -118,7 +155,7 @@ pub fn patchSession(ctx: Context, req: Request, res: Response) !Response {
     if (trimmed.len == 0) return problem.respond(res.allocator, 422, "Unprocessable Content", "the model must not be empty");
     app.sessions.setModel(id, trimmed) catch
         return problem.respond(res.allocator, 500, "Internal Server Error", "the session could not be updated");
-    return problem.json(res.allocator, try sessionJson(res.allocator, (app.sessions.load(id) catch null) orelse session));
+    return problem.json(res.allocator, try sessionJson(res.allocator, (app.sessions.load(id) catch null) orelse session, app.sessions.isRunning(id)));
 }
 
 pub fn deleteSession(ctx: Context, req: Request, res: Response) !Response {
@@ -129,6 +166,19 @@ pub fn deleteSession(ctx: Context, req: Request, res: Response) !Response {
     app.sessions.remove(id) catch
         return problem.respond(res.allocator, 500, "Internal Server Error", "the session could not be removed");
     return problem.noContent(res.allocator);
+}
+
+/// Stop the run in flight: the loop ends at the next step, and the command it waits on is killed.
+pub fn cancelRun(_: Context, req: Request, res: Response) !Response {
+    const app = attached orelse return problem.respond(res.allocator, 503, "Service Unavailable", "the app is not running");
+    const id = req.params.get("id") orelse return problem.respond(res.allocator, 400, "Bad Request", "the route needs a session id");
+    if ((app.sessions.load(id) catch null) == null) return problem.respond(res.allocator, 404, "Not Found", "there is no such session");
+    const stopped = app.cancelRun(id);
+    const body = try json.stringify(res.allocator, .{
+        .cancelled = stopped,
+        .reason = if (stopped) "" else "no run is in flight on this chat",
+    });
+    return problem.json(res.allocator, body);
 }
 
 pub fn postMessage(ctx: Context, req: Request, res: Response) !Response {
@@ -143,19 +193,19 @@ pub fn postMessage(ctx: Context, req: Request, res: Response) !Response {
     if (content.len == 0) return problem.respond(res.allocator, 422, "Unprocessable Content", "a message needs a non-empty \"content\"");
 
     const entry: message.Message = .{ .role = .user, .content = content, .at_ms = app.clock.nowMs() };
-    try session.conversation().append(session.conversation().ptr, entry);
-    app.broker.publish(session.id, .{ .message_added = entry });
-
     const wants_run = json.fieldBool(document, "run", true);
     var started = false;
     if (wants_run) {
-        started = app.spawnRun(session) catch
-            return problem.respond(res.allocator, 500, "Internal Server Error", "the run could not be started");
-        if (!started) return problem.respond(res.allocator, 409, "Conflict", "this session is already running");
+        // A second message while the agent works is a queued turn: kept in order, and run when this one ends.
+        started = app.postTurn(session, content) catch
+            return problem.respond(res.allocator, 500, "Internal Server Error", "the message could not be kept");
+    } else {
+        try session.conversation().append(session.conversation().ptr, entry);
+        app.broker.publish(session.id, .{ .message_added = entry });
     }
 
     const body = try json.stringify(res.allocator, PostedMessage{
-        .status = if (started) "running" else "idle",
+        .status = if (started) "running" else if (wants_run) "queued" else "idle",
         .message = entry,
     });
     return problem.accepted(res.allocator, body);
@@ -180,11 +230,16 @@ pub fn eventStream(ctx: Context, req: Request, res: Response) !Response {
 pub const SettingsBody = struct {
     provider: ?[]const u8 = null,
     model: ?[]const u8 = null,
-    models: ?[]const []const u8 = null,
+    /// The agents a chat may pick: a map of name → vendor details, or a plain list of names.
+    agents: ?std.json.Value = null,
+    /// The key `agents` replaced: a window or a script written before the rename still works.
+    models: ?std.json.Value = null,
     base_url: ?[]const u8 = null,
     api_key: ?[]const u8 = null,
     max_steps: ?usize = null,
     shell_timeout_sec: ?u32 = null,
+    /// The MCP servers a save names: a map of name → {command, args} or {url, headers}, dialled on the next start.
+    mcp_servers: ?std.json.Value = null,
 };
 
 pub fn getConfig(_: Context, _: Request, res: Response) !Response {
@@ -208,12 +263,15 @@ pub fn patchConfig(ctx: Context, req: Request, res: Response) !Response {
         if (trimmed.len == 0) return problem.respond(res.allocator, 422, "Unprocessable Content", "the model must not be empty");
         settings.model = trimmed;
     }
-    if (body.models) |models| {
-        if (models.len > 8) return problem.respond(res.allocator, 422, "Unprocessable Content", "at most eight models");
-        for (models) |name| {
-            if (std.mem.trim(u8, name, " \t").len == 0) return problem.respond(res.allocator, 422, "Unprocessable Content", "a model name must not be empty");
-        }
-        settings.models = models;
+    if (body.agents orelse body.models) |value| {
+        const agents = config_mod.modelsFrom(ctx.allocator, value) catch
+            return problem.respond(res.allocator, 422, "Unprocessable Content", "agents is a map of name → provider details, or a list of names");
+        if (agents.len > app_mod.max_models) return problem.respond(res.allocator, 422, "Unprocessable Content", "at most eight agents");
+        settings.models = agents;
+    }
+    if (body.mcp_servers) |value| {
+        settings.mcp_servers = config_mod.serversFrom(ctx.allocator, value) catch
+            return problem.respond(res.allocator, 422, "Unprocessable Content", "mcp_servers is a map of name → {command, args} or {url, headers}");
     }
     if (body.base_url) |base_url| settings.base_url = std.mem.trim(u8, base_url, " \t");
     if (body.api_key) |api_key| settings.api_key = std.mem.trim(u8, api_key, " \t");
@@ -227,11 +285,17 @@ pub fn patchConfig(ctx: Context, req: Request, res: Response) !Response {
     }
 
     app.apply(settings) catch |err| return problem.respond(res.allocator, 422, "Unprocessable Content", switch (err) {
-        error.InvalidBaseUrl => "the endpoint must start with http:// or https://",
+        error.InvalidBaseUrl => "an endpoint must start with http:// or https://",
+        error.ModelNameEmpty => "a model name must not be empty",
         error.ModelTooLong => "the model name is too long",
         error.BaseUrlTooLong => "the endpoint is too long",
         error.ApiKeyTooLong => "the key is too long",
         error.TooManyModels => "at most eight models",
+        error.TooManyMcpServers => "at most eight MCP servers",
+        error.McpServerNameEmpty => "an MCP server needs a name",
+        error.McpServerTooLong => "an MCP server value is too long",
+        error.InvalidMcpUrl => "an MCP server url must start with http:// or https://",
+        error.McpServerTransport => "an MCP server names either a command or a url, never both",
     });
     return problem.json(res.allocator, try app.settingsJson(res.allocator));
 }
@@ -254,6 +318,8 @@ const SessionBody = struct {
     created_at: i64,
     updated_at: i64,
     message_count: usize,
+    /// A run is in flight: the one fact a window needs to know whether Send would be refused.
+    running: bool,
 };
 
 const PostedMessage = struct {
@@ -261,7 +327,7 @@ const PostedMessage = struct {
     message: message.Message,
 };
 
-fn sessionJson(allocator: std.mem.Allocator, session: *service_mod.Session) ![]u8 {
+fn sessionJson(allocator: std.mem.Allocator, session: *service_mod.Session, running: bool) ![]u8 {
     return json.stringify(allocator, SessionBody{
         .id = session.id,
         .title = session.title,
@@ -271,6 +337,7 @@ fn sessionJson(allocator: std.mem.Allocator, session: *service_mod.Session) ![]u
         .created_at = session.created_at,
         .updated_at = session.updated_at,
         .message_count = session.entries.items.len,
+        .running = running,
     });
 }
 

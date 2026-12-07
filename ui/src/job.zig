@@ -2,7 +2,7 @@
 const std = @import("std");
 const api = @import("api.zig");
 
-pub const Kind = enum { none, list, show, create, send, settings, tools, save, switch_model };
+pub const Kind = enum { none, list, show, create, send, cancel, settings, tools, save, switch_model };
 
 pub const Job = struct {
     io: std.Io,

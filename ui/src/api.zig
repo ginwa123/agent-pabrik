@@ -52,6 +52,9 @@ pub const Transport = struct {
     }
 };
 
+/// Where the backend answers when nothing says otherwise: `src/config.zig`'s own default port, so two bare commands meet.
+pub const default_base_url = "http://127.0.0.1:8791";
+
 /// A real HTTP client for one backend: the base URL is the only thing the app configures.
 pub const Client = struct {
     allocator: std.mem.Allocator,

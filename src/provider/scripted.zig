@@ -11,6 +11,7 @@ pub const Scripted = struct {
     last_message_count: usize = 0,
     last_role: ?message.Role = null,
     last_tool_output: []const u8 = "",
+    last_system_prompt: []const u8 = "",
 
     pub fn init(steps: []const provider.Response) Scripted {
         return .{ .steps = steps };
@@ -24,6 +25,7 @@ pub const Scripted = struct {
         const self: *Scripted = @ptrCast(@alignCast(ptr));
         self.requests += 1;
         self.last_message_count = request.messages.len;
+        self.last_system_prompt = request.system_prompt;
         if (request.messages.len > 0) {
             const last = request.messages[request.messages.len - 1];
             self.last_role = last.role;

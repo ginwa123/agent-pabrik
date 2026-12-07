@@ -2,9 +2,10 @@
 
 `agent-pabrik` is a **minimalist AI coding agent**: one server, and a desktop window onto it. The server runs an
 agent loop (model → tool call → tool result → answer), exposes it over REST + SSE, keeps every session in SQLite,
-and offers its one tool to MCP clients over HTTP or stdio. There is exactly one tool — `command` — and that is
-deliberate. Small surface, small files, no framework machinery. The window (`ui/`) is a client of that surface and
-nothing more; its own rules live in [`ui/AGENTS.md`](ui/AGENTS.md).
+and offers its stateless tools to MCP clients over HTTP or stdio. A run carries ten built-ins — `command` and
+`process`, four file tools, the plan pair, the memory pair — and nothing else unless an MCP catalog is dialled.
+Ten small tools in three files, no framework machinery. The window (`ui/`) is a client of that surface and nothing
+more; its own rules live in [`ui/AGENTS.md`](ui/AGENTS.md).
 
 ## Stack, and nothing else
 
@@ -18,7 +19,7 @@ nothing more; its own rules live in [`ui/AGENTS.md`](ui/AGENTS.md).
 ## The rules of this repo
 
 1. **A comment block is ONE line.** `zig build zginlint:check` runs `zginlint --max-comment-lines 1` over `src`,
-   `ui` and `build.zig` — one count for both trees, `0 finding(s) in 38 file(s)` — and any finding fails the run.
+   `ui` and `build.zig` — one count for both trees, `0 finding(s) in 39 file(s)` — and any finding fails the run.
    A block is a run of comment-only lines, so a two-line explanation already fails. No suppression, no baseline.
 2. **A file may carry at most 2000 code lines** (`zginlint/max-file-lines`). When a file reaches that, split it
    by seam (store / service / handlers), never by line count.
@@ -32,23 +33,42 @@ nothing more; its own rules live in [`ui/AGENTS.md`](ui/AGENTS.md).
    agent can only reach through a socket is not finished — `mcp` exists for exactly that reason.
 7. **stdout is a machine channel.** CLI commands print one JSON object on stdout and nothing else; diagnostics go
    to stderr. Exit `0` on success, non-zero on failure, so a shell can branch without parsing JSON.
+8. **A window change ships with an E2E test — the glinlandui devtool is the Playwright of this repo.** Drive the
+   real nodes in `ui/src/e2e_test.zig` (`glinlandui.testing.Driver`: `click`, `typeText`, `key`, `hasText`) instead
+   of trusting a unit test's opinion; `agent-pabrik-ui --dev --do=click:app.settings --do=type:settings.api_key:sk-x --text`
+   runs the same tree headlessly against a live backend when the bug has to be seen to be believed.
 
 ## Layout
 
 ```
 src/main.zig              process entry: argv → cli.run, one JSON object out
 src/root.zig              the module surface + the test{} block that reaches every file
-src/config.zig            Config: defaults ← agent-pabrik.json ← env ← flags
+src/config.zig            Config: defaults ← agent-pabrik.json ← env ← flags; ModelConfig = one vendor per model
+src/child.zig             spawn helpers: occupyStandardInput, and the tree-kill handle (job object / process group)
+src/windows_job.zig       the Win32 calls behind that handle, compiled only on a Windows target
 src/{log,ids,clock,json}.zig   the injected infrastructure (no globals, no hidden state)
 src/agent/message.zig     the transcript: role, content, tool_calls, tool_call_id, at_ms
 src/agent/tool.zig        Definition / Call / Outcome / Tool / Registry — the tool seam
 src/agent/loop.zig        the run: ask the model, execute tool calls, append results, stop when it answers
-src/tools/command.zig     the ONE tool: /bin/sh -c (cmd.exe /C), drain both pipes, kill at the deadline
-src/provider/             provider.zig (interface), scripted.zig (offline demo), openai.zig (chat/completions)
+src/agent/instructions.zig  PABRIK.md/CLAUDE.md/AGENTS.md from the run's cwd → the system prompt
+src/agent/catalog.zig     Entry{tool, server} + Catalog: find / search / suggest over the discoverable tools
+src/tools/command.zig     the shell: /bin/sh -c (cmd.exe /C), drain both pipes, kill at the deadline
+src/tools/jobs.zig        background commands: one log file each, a reaper per job, stop on request
+src/tools/process_tool.zig  the process tool: list / output / stop over those jobs
+src/tools/file_tools.zig  read_file / write_file / text_replace / remove_file — cwd-relative, reads capped
+src/tools/plan_tools.zig  get_plan / update_plan — the session's plan, on its `sessions.plan` column
+src/tools/memory_tools.zig  save_memory / load_memory — notes in the `memories` table, LIKE search + tags
+src/tools/catalog_tools.zig  search_tool / view_tool / call_tool — the three that browse a catalog
+src/tools/mcp_tool.zig    one MCP tool as a tool: mcp_<server>_<tool> forwards to its client
+src/provider/             provider.zig (interface), scripted.zig (offline demo), openai.zig (chat/completions), anthropic.zig (messages)
 src/session/store.zig     SQLite: sessions + messages, the only place that speaks SQL
 src/session/service.zig   live sessions, append-and-persist, one run in flight per session
-src/mcp/server.zig        JSON-RPC 2.0 dispatcher (initialize, ping, tools/list, tools/call)
+src/mcp/server.zig        JSON-RPC 2.0 dispatcher (initialize, ping, tools/list, tools/call) — the server side
 src/mcp/stdio.zig         the same dispatcher over newline-delimited stdin/stdout
+src/mcp/client.zig        the client side: Transport seam, handshake, tools/list, tools/call (mutex-serialised)
+src/mcp/stdio_client.zig  spawn + newline JSON-RPC matched by id + a 15 s handshake watchdog
+src/mcp/http_client.zig   one POST per message, session-id echo, JSON or SSE `data:` reply
+src/mcp/pool.zig          dial every configured server, collect their tools, report the ones that stayed silent
 src/http/problem.zig      RFC 9457-style problem+json
 src/http/sse.zig          per-session fan-out + event rendering
 src/http/handlers.zig     HTTP → service. No business rules here.
@@ -61,7 +81,7 @@ The window is its own module under `ui/`; its rules, and the traps this toolkit 
 [`ui/AGENTS.md`](ui/AGENTS.md).
 
 ```
-ui/src/main.zig           window, Host, `--base-url`, `--smoke`
+ui/src/main.zig           window, Host, `--base-url`, `--smoke`, `--dev` (the glinlandui devtool)
 ui/src/app.zig            the Activity: owns the client and the ViewModel, declares `content`
 ui/src/view_model.zig     the only place the window's state is written; every public fn is an intent
 ui/src/view.zig           pure declaration: sidebar, transcript, composer, settings pane
@@ -78,14 +98,14 @@ ui/src/e2e_test.zig       the acceptance path, headless
 ```sh
 zig build                        # the server (no window toolchain needed)
 zig build ui                     # the window, into zig-out/bin/agent-pabrik-ui
-zig build test --summary all     # everything: 89 server + 34 window tests, prints "N/N tests passed"
+zig build test --summary all     # everything: 190 server + 80 window tests, prints "N/N tests passed"
 zig build test:backend           # the server alone
-zig build test:ui                # the window alone
-zig build zginlint:check         # prints "0 finding(s) in 38 file(s)"
+zig build test:ui                # the window alone, unit suite + headless E2E
+zig build zginlint:check         # prints "0 finding(s) in 57 file(s)"
 ```
 
-Thresholds to expect: **89 server tests, 34 window tests, 123 in `zig build test`**, and the lint count is the
-number of files both trees hold (`src` 26, `ui` 12, plus `build.zig`). If the count drops, something stopped being
+Thresholds to expect: **190 server tests, 80 window tests, 270 in `zig build test`**, and the lint count is the
+number of files both trees hold (`src` 41, `ui` 15, plus `build.zig`). If the count drops, something stopped being
 linted — that is a failure even when it says `0 finding(s)`.
 
 Plus, on macOS, prove the thing still works end to end:
@@ -94,15 +114,25 @@ Plus, on macOS, prove the thing still works end to end:
 ./zig-out/bin/agent-pabrik run --provider scripted --prompt "echo hi" --data-dir /tmp/ap
 ./zig-out/bin/agent-pabrik serve --port 8791 --data-dir /tmp/ap &
 curl -sN http://127.0.0.1:8791/api/sessions/$SID/events &
+
+# the window, driven headlessly by the glinlandui devtool: real nodes, real backend, tree on stdout
+./zig-out/bin/agent-pabrik-ui --dev --base-url http://127.0.0.1:8791 \
+  --do=click:app.settings --do=type:settings.api_key:sk-live --text
+
+# the same devtool, inside a live window: right-click any node → "Inspect element" (or GLIN_DEVTOOLS=1)
+./zig-out/bin/agent-pabrik-ui --inspect
 ```
 
 ## Adding a tool
 
-One file under `src/tools/`, exporting a `definition` (name, description, JSON Schema) and an `invoke` that
-returns `{ ok, output }`. Register it in `App.init` by growing the `tools` array, and in `cli/runner.zig`'s
-`listTools`/`serveMcp` if the CLI should reach it. Nothing else changes: the agent loop, the SSE events, the
-`/api/tools` route and MCP `tools/list` all read the same registry. Keep the tool count honest — the point of
-this repo is one sharp tool.
+One file under `src/tools/`, exporting a `definition` (name, description, JSON Schema) and an `asTool()` whose
+`invoke` returns `{ ok, output }` — a refusal via `tool.fail`, never a bare error, because the model reads the text.
+Then list it in `App.builtinDefinitions` and in `App.exposedTools` (both arrays are the same order, and
+`builtin_tools` in `app.zig` is the count), and add it to `cli/runner.zig`'s `serveMcp` if a session-less MCP
+client may reach it. Nothing else changes: the `tools` CLI, `/api/tools`, the loop and MCP `tools/list` all read
+those two arrays. A tool that acts on the session rather than the disk takes `ctx.session_id` from
+`tool.Context`; a tool that needs the database holds a `*session.Store` set in `App.init`. Keep the count honest —
+this repo stays small because every tool earns its description.
 
 ## Zig 0.16 gotchas this repo already paid for
 
@@ -115,6 +145,16 @@ this repo is one sharp tool.
 - A SQLite text column bound with an empty slice is **NULL** in ruangsql → never declare `NOT NULL` on
   `content` / `tool_calls` / `tool_call_id`.
 - An SSE handler must return `error.WouldBlock` after the handshake; the `SseManager` owns the fd from there.
+- A failed model call is a transcript entry with `role: "error"` (`message.Role.@"error"`): the loop writes the
+  provider's own words there, the chat shows it in the danger colour, and both providers skip it when rendering a
+  request — a note for the person must never reach the vendor.
+- Reasoning is display data. A model entry may name `reasoning_effort` (OpenAI-compatible `chat/completions`) or
+  `thinking` + `thinking_budget` (Anthropic); the reply's own words land in `message.reasoning`, are persisted,
+  streamed and shown dimmed above the answer. OpenAI-compatible vendors never get it back (DeepSeek's own API 400s
+  on a replayed `reasoning_content`). Anthropic is the exception: its thinking blocks carry a signature, and the
+  API refuses a tool result whose last assistant turn lost them — so `reasoning_raw` is the exact JSON, re-emitted
+  before the text and tool blocks. Only `reasoning_effort` belongs in a chat-completions body: `thinking` and
+  `enable_thinking` there are not part of the protocol.
 - Ownership at a seam is explicit: `Broker.send` borrows the payload, `Broker.publish` frees what it rendered.
   Mixing the two is how an "Invalid free" panic reaches production.
 - ruangsql does **not** commit its sqlite3 amalgamation (`.gitignore` says `/vendor/`, fetched by
@@ -122,6 +162,46 @@ this repo is one sharp tool.
   take the system libsqlite3 path and never notice; **Windows (and a clean macOS runner) must have the
   amalgamation in `zig-pkg/databases-*/vendor/sqlite3/` before `zig build`** — that is exactly what CI does, and
   `zig build -Dsqlite-vendor=true` reproduces the vendored path locally in one command.
+- **A truncated `command` keeps both ends and still reports the truth.** The capture keeps the first half and a
+  rolling last half of each stream, marks the gap, and reports `output_bytes`; reading to end of stream is what keeps
+  a cut output from SIGPIPE-ing the child into `exit_code: null`. Closing the pipe at the cap used to turn a
+  successful `git log` into "failed".
+- **A child's stdin pipe needs fd 0 claimed first** — `src/child.zig`'s `occupyStandardInput` (Zig's spawn would
+  otherwise dup2 onto a no-op fd 0 when the parent started with stdin closed). `command` uses it only when a call
+  passes `stdin`, and the MCP stdio client uses it always.
+- **The plan is a session column, and the loop re-reads it before every step.** `sessions.plan` holds the markdown;
+  `update_plan` writes it whole or edits one snippet, `get_plan` reads it back, and `loop.Deps.plan` (a
+  `PlanReader` bound to the store and the session id in `App.runNow`) is asked again each iteration, so
+  `instructions.withPlan` puts an edit made mid-run into the very next prompt — that is what survives a compaction.
+  `tool.Context.session_id` is the only plumbing: a plan tool refuses a call with no session instead of guessing.
+- **A memory is a note in the same SQLite, searched with LIKE.** `memories(content, tags, created_at)` is per
+  data directory, not per chat, and it has no FTS5 (the vendored amalgamation may not compile it in) — every word
+  becomes `LIKE '%word%' ESCAPE '\'`, so `%` and `_` in a search are the characters typed, not wildcards. `limit`
+  is capped at 50, `total_count` says what the page left out.
+- **An MCP tool is not in the prompt.** MCP can add dozens of tools, so they live in `agent/catalog.zig` and reach
+  the model through `search_tool` → `view_tool` → `call_tool`; `App.exposedTools` adds those three only when the
+  catalog is non-empty, so a bare config exposes the ten built-ins and nothing more. A tool found on server `fs`
+  is named `mcp_fs_<tool>`, and `call_tool` takes that name.
+- **A process started with stdin closed hands its stdio server a dead fd 0.** Zig's `spawn` dup2s the stdin pipe
+  onto fd 0, and `dup2(0, 0)` is a no-op that leaves `CLOEXEC` set, so the pipe is closed at exec. `Stdio.spawn`
+  opens `/dev/null` first to claim fd 0 for the duration of the spawn (`occupyStandardInput`). CI and any daemon
+  started without a stdin hit this; a terminal does not.
+- **A background job belongs to its process, and dies with it.** `jobs.zig` writes one log per job (stdout and
+  stderr to the same fd, so the order survives), keeps a reaper thread inside `child.wait`, and kills the process
+  group — or the Windows job object — on stop and on `App.deinit`. A model that wants a server must say
+  `mode: "background"`: `&` in a foreground call holds the pipes and reads as a timeout.
+- **A cancelled chat kills the command it is waiting on.** `Service.beginRun` allocates one `std.atomic.Value(bool)`
+  per run; the loop checks it between steps and the shell watchdog polls it every 20 ms, so `DELETE
+  /api/sessions/:id/run` ends both. The flag dies with `endRun`, which runs after the loop returns.
+- **The project's rules are read from the run's cwd, not from the server's install directory.**
+  `src/agent/instructions.zig` loads `PABRIK.md`/`CLAUDE.md`/`AGENTS.md` from `session.cwd` (the process directory
+  when the session names none, which is what `command` inherits too) and `App.runNow` hands the result to the loop as
+  `system_prompt`. It opens files only — a missing rule file stays missing, since creating one would be a write the
+  person never asked for. `.limited(64 KiB)` with `Reader.appendRemaining` keeps the cut prefix (`allocRemaining`
+  throws it away on `StreamTooLong`), and the marker says the rest was cut.
+- `mcp_servers` is startup config: `PATCH /api/config` stores it, writes it back, and answers
+  `"restart_required": true`. The running pool is not re-dialled — reconnecting under live runs would need a lock
+  around every catalog lookup for a feature nobody asked to be instant.
 - Windows also needs `curl` **and** `openssl` in vcpkg (`C:/vcpkg/installed/x64-windows`): kabelweb's server
   half references `SSL_*` from its HTTP/2 TLS module, and its probe only takes the system path when both headers
   are present — otherwise the link dies on 12 undefined `SSL_*` symbols. `.github/workflows/ci.yml` installs both

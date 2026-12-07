@@ -10,6 +10,8 @@ pub const Session = struct {
     created_at: i64 = 0,
     updated_at: i64 = 0,
     message_count: usize = 0,
+    /// A run is in flight: the backend knows, so the window never infers it from the transcript.
+    running: bool = false,
 };
 
 pub const ToolCall = struct {
@@ -24,6 +26,8 @@ pub const Message = struct {
     tool_calls: []const ToolCall = &.{},
     tool_call_id: []const u8 = "",
     at_ms: i64 = 0,
+    /// What the model said to itself before answering: shown above the answer, dimmed.
+    reasoning: []const u8 = "",
 };
 
 pub const Listing = struct {
@@ -40,23 +44,108 @@ pub const Posted = struct {
     message: Message = .{},
 };
 
-/// What the backend says about itself: what a run will use, and where MCP answers.
+/// What the backend says about itself: the agents it offers, and where MCP answers.
 pub const Settings = struct {
-    provider: []const u8 = "",
+    /// The model a new chat starts on: the name the document points at.
     model: []const u8 = "",
-    base_url: []const u8 = "",
-    max_steps: usize = 8,
-    shell_timeout_sec: u32 = 30,
-    api_key_set: bool = false,
-    /// The models a chat may pick from.
-    models: []const []const u8 = &.{},
+    /// Every agent a chat may pick, each with its own vendor and endpoint.
+    agents: std.json.Value = .{ .null = {} },
     mcp: Mcp = .{},
+    /// The MCP servers the backend dialled at startup, exactly as its config file spells them.
+    mcp_servers: std.json.Value = .{ .null = {} },
+    /// A save changed the server list; the running process only picks it up on its next start.
+    restart_required: bool = false,
+    /// The last change reached the config file; an older backend never sends it, and never wrote one either.
+    persisted: bool = true,
 
     pub const Mcp = struct {
         http: []const u8 = "",
         stdio: []const u8 = "",
     };
 };
+
+/// One model as the picker shows it: the name, and the vendor behind it.
+pub const ModelEntry = struct {
+    name: []const u8 = "",
+    provider: []const u8 = "",
+    model: []const u8 = "",
+    endpoint: []const u8 = "",
+    max_steps: usize = 0,
+    shell_timeout_sec: usize = 0,
+    /// What the settings form shows for this entry's reasoning: the vendor's own knobs, empty when it names none.
+    reasoning_effort: []const u8 = "",
+    thinking: []const u8 = "",
+    thinking_budget: u32 = 0,
+};
+
+/// The agents in a settings body, in the order the document lists them.
+pub fn modelEntries(arena: std.mem.Allocator, models: std.json.Value) ![]ModelEntry {
+    const map = switch (models) {
+        .object => |object| object,
+        // An older backend answered with bare names; a name is still a model.
+        .array => |list| {
+            const entries = try arena.alloc(ModelEntry, list.items.len);
+            for (list.items, 0..) |item, index| {
+                entries[index] = .{ .name = switch (item) {
+                    .string => |text| text,
+                    else => "",
+                } };
+            }
+            return entries;
+        },
+        else => return &.{},
+    };
+    const entries = try arena.alloc(ModelEntry, map.count());
+    var iterator = map.iterator();
+    var at: usize = 0;
+    while (iterator.next()) |item| : (at += 1) {
+        const detail = switch (item.value_ptr.*) {
+            .object => |object| object,
+            else => std.json.ObjectMap{},
+        };
+        entries[at] = .{
+            .name = item.key_ptr.*,
+            .provider = fieldText(detail, "provider"),
+            .model = fieldText(detail, "model"),
+            .endpoint = fieldText(detail, "base_url"),
+            .max_steps = fieldCount(detail, "max_steps"),
+            .shell_timeout_sec = fieldCount(detail, "shell_timeout_sec"),
+            .reasoning_effort = fieldText(detail, "reasoning_effort"),
+            .thinking = fieldText(detail, "thinking"),
+            .thinking_budget = fieldBudget(detail, "thinking_budget"),
+        };
+    }
+    return entries;
+}
+
+/// The entry a document points at, or null when it lists no such name.
+pub fn modelNamed(entries: []const ModelEntry, name: []const u8) ?ModelEntry {
+    for (entries) |entry| {
+        if (std.mem.eql(u8, entry.name, name)) return entry;
+    }
+    return null;
+}
+
+fn fieldText(map: std.json.ObjectMap, key: []const u8) []const u8 {
+    const value = map.get(key) orelse return "";
+    return switch (value) {
+        .string => |text| text,
+        else => "",
+    };
+}
+
+fn fieldCount(map: std.json.ObjectMap, key: []const u8) usize {
+    const value = map.get(key) orelse return 0;
+    if (value != .integer or value.integer <= 0) return 0;
+    return @intCast(value.integer);
+}
+
+/// A token budget: a number a vendor takes, or zero when the entry names none.
+fn fieldBudget(map: std.json.ObjectMap, key: []const u8) u32 {
+    const value = map.get(key) orelse return 0;
+    if (value != .integer or value.integer <= 0) return 0;
+    return std.math.cast(u32, value.integer) orelse 0;
+}
 
 /// A settings change as both the form and the JSON box express it: absent fields are not sent.
 pub const Patch = struct {
@@ -66,6 +155,8 @@ pub const Patch = struct {
     api_key: ?[]const u8 = null,
     max_steps: ?usize = null,
     shell_timeout_sec: ?u32 = null,
+    /// The agents a chat may pick, exactly as the document wrote them: a map of name → vendor details.
+    agents: ?std.json.Value = null,
 
     /// The body `PATCH /api/config` takes: one object, only the fields that were named.
     pub fn body(self: Patch, arena: std.mem.Allocator) ![]const u8 {
@@ -119,50 +210,91 @@ pub fn tools(arena: std.mem.Allocator, body: []const u8) !Tools {
     return parse(Tools, arena, body);
 }
 
-/// The document the JSON box shows and accepts: what a run uses and the models it may pick, no key.
-pub fn settingsText(buffer: []u8, values: Settings, models: []const []const u8) []const u8 {
-    var list: [512]u8 = undefined;
-    var length: usize = 0;
-    length += add(&list, length, ",\"models\":[");
-    for (models, 0..) |name, index| {
-        if (index > 0) length += add(&list, length, ",");
-        length += (std.fmt.bufPrint(list[length..], "\"{s}\"", .{name}) catch return "").len;
-    }
-    length += add(&list, length, "]");
-    return std.fmt.bufPrint(
-        buffer,
-        "{{\"provider\":\"{s}\",\"model\":\"{s}\",\"base_url\":\"{s}\",\"max_steps\":{d},\"shell_timeout_sec\":{d}{s}}}",
-        .{ values.provider, values.model, values.base_url, values.max_steps, values.shell_timeout_sec, list[0..length] },
-    ) catch "";
-}
-
-fn add(buffer: []u8, at: usize, text: []const u8) usize {
-    if (at + text.len > buffer.len) return 0;
-    @memcpy(buffer[at..][0..text.len], text);
-    return text.len;
-}
-
 /// The settings as one document a person can read and edit: the same values, indented when asked.
-pub fn settingsDocument(arena: std.mem.Allocator, values: Settings, models: []const []const u8, pretty: bool) ![]const u8 {
+pub fn settingsDocument(arena: std.mem.Allocator, default_model: []const u8, models: std.json.Value, servers: std.json.Value, pretty: bool) ![]const u8 {
     const Document = struct {
-        provider: []const u8,
         model: []const u8,
-        base_url: []const u8,
-        max_steps: usize,
-        shell_timeout_sec: u32,
-        models: []const []const u8,
+        agents: std.json.Value,
+        /// Present only when the backend named a server, so a document without one says nothing about it.
+        mcp_servers: ?std.json.Value = null,
     };
     var out: std.Io.Writer.Allocating = .init(arena);
     errdefer out.deinit();
     try std.json.Stringify.value(Document{
-        .provider = values.provider,
-        .model = values.model,
-        .base_url = values.base_url,
-        .max_steps = values.max_steps,
-        .shell_timeout_sec = values.shell_timeout_sec,
-        .models = models,
-    }, .{ .whitespace = if (pretty) .indent_2 else .minified }, &out.writer);
+        .model = default_model,
+        .agents = models,
+        .mcp_servers = if (servers == .null) null else servers,
+    }, .{ .whitespace = if (pretty) .indent_2 else .minified, .emit_null_optional_fields = false }, &out.writer);
     return out.toOwnedSlice();
+}
+
+/// One model as the window's form holds it: the values the JSON face must show so the two faces cannot disagree.
+pub const FormModel = struct {
+    name: []const u8 = "",
+    provider: []const u8 = "",
+    base_url: []const u8 = "",
+    model: []const u8 = "",
+    max_steps: usize = 0,
+    shell_timeout_sec: u32 = 0,
+    api_key: []const u8 = "",
+    /// The reasoning knobs: an empty one (or a zero budget) means the entry names none and the key is left out.
+    reasoning_effort: []const u8 = "",
+    thinking: []const u8 = "",
+    thinking_budget: u32 = 0,
+};
+
+/// The backend's document with the entry the form edits replaced by the form's own values, so both faces say one thing.
+pub fn documentWithForm(arena: std.mem.Allocator, default_model: []const u8, models: std.json.Value, servers: std.json.Value, form: FormModel, pretty: bool) ![]const u8 {
+    if (form.name.len == 0) return settingsDocument(arena, default_model, models, servers, pretty);
+    var map: std.json.ObjectMap = .empty;
+    if (models == .object) {
+        var iterator = models.object.iterator();
+        while (iterator.next()) |item| try map.put(arena, item.key_ptr.*, item.value_ptr.*);
+    }
+    // Keep every field the form has no input for, then let the form own every field it does edit.
+    var entry: std.json.ObjectMap = .empty;
+    if (models == .object) {
+        if (models.object.get(form.name)) |old| {
+            if (old == .object) {
+                var fields = old.object.iterator();
+                while (fields.next()) |field| {
+                    if (ownedByForm(field.key_ptr.*)) continue;
+                    try entry.put(arena, field.key_ptr.*, field.value_ptr.*);
+                }
+            }
+        }
+    }
+    // The order the backend's own document uses: the vendor, the model it asks, then where it dials.
+    if (form.provider.len > 0) try entry.put(arena, "provider", .{ .string = form.provider });
+    if (form.model.len > 0) try entry.put(arena, "model", .{ .string = form.model });
+    try entry.put(arena, "base_url", .{ .string = form.base_url });
+    if (form.max_steps > 0) try entry.put(arena, "max_steps", .{ .integer = @intCast(form.max_steps) });
+    if (form.shell_timeout_sec > 0) try entry.put(arena, "shell_timeout_sec", .{ .integer = form.shell_timeout_sec });
+    // The one field no backend ever sends back: it is here only because this window typed it.
+    if (form.api_key.len > 0) try entry.put(arena, "api_key", .{ .string = form.api_key });
+    // The reasoning knobs: written while the form names one, dropped when the form leaves it empty.
+    if (form.reasoning_effort.len > 0) try entry.put(arena, "reasoning_effort", .{ .string = form.reasoning_effort });
+    if (form.thinking.len > 0) try entry.put(arena, "thinking", .{ .string = form.thinking });
+    if (form.thinking_budget > 0) try entry.put(arena, "thinking_budget", .{ .integer = @intCast(form.thinking_budget) });
+    try map.put(arena, form.name, .{ .object = entry });
+    return settingsDocument(arena, form.name, .{ .object = map }, servers, pretty);
+}
+
+/// The keys the form writes itself: everything else in an entry is the JSON face's and must survive a save.
+fn ownedByForm(key: []const u8) bool {
+    for ([_][]const u8{ "model", "provider", "base_url", "max_steps", "shell_timeout_sec", "api_key", "reasoning_effort", "thinking", "thinking_budget" }) |owned| {
+        if (std.mem.eql(u8, key, owned)) return true;
+    }
+    return false;
+}
+
+/// Just the `agents` field of a settings body, so the JSON face can keep the vendors it did not edit.
+pub fn modelsValue(arena: std.mem.Allocator, body: []const u8) std.json.Value {
+    const document = parse(std.json.Value, arena, body) catch return .{ .null = {} };
+    return switch (document) {
+        .object => |map| map.get("agents") orelse map.get("models") orelse .{ .null = {} },
+        else => .{ .null = {} },
+    };
 }
 
 /// The same for a change: what `Apply JSON` would send, written back as a document worth editing.
@@ -231,20 +363,91 @@ test "a tool report is shown as the command's output, not as its JSON" {
     try std.testing.expectEqualStrings("not a report", toolOutput(arena.allocator(), "not a report"));
 }
 
-test "the backend's settings are read with the MCP entry points" {
+test "the backend's settings name the models, and each one carries its own vendor" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
+    const allocator = arena.allocator();
 
     const body =
-        \\{"provider":"openai","model":"gpt-5","base_url":"https://api.openai.com/v1","max_steps":4,"shell_timeout_sec":30,"api_key_set":true,"data_dir":"/tmp/x","mcp":{"http":"http://127.0.0.1:8791/mcp","stdio":"agent-pabrik mcp"}}
+        \\{"model":"worker","agents":{"researcher":{"provider":"openai","base_url":"https://api.openai.com/v1","max_steps":8,"shell_timeout_sec":30},"worker":{"provider":"anthropic","model":"claude-sonnet-4-5","base_url":"https://api.anthropic.com/v1"}},"mcp":{"http":"http://127.0.0.1:8791/mcp","stdio":"agent-pabrik mcp"}}
     ;
-    const read = try settings(arena.allocator(), body);
+    const read = try settings(allocator, body);
+    const entries = try modelEntries(allocator, read.agents);
 
-    try std.testing.expectEqualStrings("openai", read.provider);
-    try std.testing.expectEqualStrings("gpt-5", read.model);
-    try std.testing.expectEqual(@as(usize, 4), read.max_steps);
-    try std.testing.expect(read.api_key_set);
+    try std.testing.expectEqualStrings("worker", read.model);
+    try std.testing.expectEqual(@as(usize, 2), entries.len);
+    try std.testing.expectEqualStrings("researcher", entries[0].name);
+    try std.testing.expectEqualStrings("openai", entries[0].provider);
+    try std.testing.expectEqual(@as(usize, 8), entries[0].max_steps);
+    const worker = modelNamed(entries, "worker").?;
+    try std.testing.expectEqualStrings("anthropic", worker.provider);
+    try std.testing.expectEqualStrings("claude-sonnet-4-5", worker.model);
+    try std.testing.expectEqualStrings("https://api.anthropic.com/v1", worker.endpoint);
     try std.testing.expectEqualStrings("http://127.0.0.1:8791/mcp", read.mcp.http);
+}
+
+test "the document a form holds is written with the form's own values, key included" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const models = try parse(std.json.Value, allocator, "{\"researcher\":{\"provider\":\"openai\",\"base_url\":\"https://api.openai.com/v1\",\"max_steps\":8,\"shell_timeout_sec\":30},\"worker\":{\"provider\":\"anthropic\",\"model\":\"claude-sonnet-4-5\",\"base_url\":\"https://api.anthropic.com/v1\"}}");
+
+    const body = try documentWithForm(allocator, "researcher", models, .{ .null = {} }, .{
+        .name = "researcher",
+        .provider = "openai",
+        .base_url = "https://example.invalid/v1",
+        .max_steps = 4,
+        .shell_timeout_sec = 30,
+        .api_key = "sk-live",
+    }, false);
+
+    // The entry the form edits is the form's, the key it typed is in the document, and the other model is untouched.
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"base_url\":\"https://example.invalid/v1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"max_steps\":4") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"api_key\":\"sk-live\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "claude-sonnet-4-5") != null);
+}
+
+test "a save from the form keeps the fields the form has no input for" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const models = try parse(std.json.Value, allocator, "{\"deepseek\":{\"provider\":\"openai\",\"base_url\":\"https://opencode.ai/v1\",\"temperature\":0.3}}");
+
+    const body = try documentWithForm(allocator, "deepseek", models, .{ .null = {} }, .{
+        .name = "deepseek",
+        .provider = "openai",
+        .base_url = "https://opencode.ai/v1",
+        .max_steps = 6,
+        .api_key = "sk-new",
+    }, false);
+
+    // A key with no input of its own is the JSON face's, so a form save must carry it through untouched.
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"temperature\":0.3") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"max_steps\":6") != null);
+    // The reasoning knobs are the form's now, and a form that names none sends none — that is how one is switched off.
+    try std.testing.expect(std.mem.indexOf(u8, body, "reasoning_effort") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"thinking\"") == null);
+}
+
+test "the reasoning knobs the form holds are the ones the document carries" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const models = try parse(std.json.Value, allocator, "{\"claude\":{\"provider\":\"anthropic\",\"base_url\":\"https://api.anthropic.com/v1\"}}");
+
+    const body = try documentWithForm(allocator, "claude", models, .{ .null = {} }, .{
+        .name = "claude",
+        .provider = "anthropic",
+        .base_url = "https://api.anthropic.com/v1",
+        .max_steps = 8,
+        .shell_timeout_sec = 30,
+        .thinking = "on",
+        .thinking_budget = 8192,
+    }, false);
+
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"thinking\":\"on\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"thinking_budget\":8192") != null);
 }
 
 test "a settings body names only the fields that changed, so a paste is a change" {
@@ -281,4 +484,33 @@ test "a chat is titled after the folder it will work in" {
     try std.testing.expectEqualStrings("project", folderName("/Users/ginwa/project/"));
     try std.testing.expectEqualStrings("work", folderName("C:\\work"));
     try std.testing.expectEqualStrings("/", folderName("/"));
+}
+
+test "a form save carries the MCP servers the backend named, untouched" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const models = try parse(std.json.Value, allocator, "{\"deepseek\":{\"provider\":\"openai\",\"base_url\":\"https://opencode.ai/v1\"}}");
+    const servers = try parse(std.json.Value, allocator, "{\"files\":{\"command\":\"node\",\"args\":[\"server.js\"]}}");
+
+    const body = try documentWithForm(allocator, "deepseek", models, servers, .{
+        .name = "deepseek",
+        .provider = "openai",
+        .base_url = "https://opencode.ai/v1",
+        .max_steps = 4,
+        .api_key = "sk-new",
+    }, false);
+
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"mcp_servers\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"files\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "server.js") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"max_steps\":4") != null);
+
+    // A backend that named no server writes no key at all, so an older process still reads the document.
+    const plain = try documentWithForm(allocator, "deepseek", models, .{ .null = {} }, .{
+        .name = "deepseek",
+        .provider = "openai",
+        .base_url = "https://opencode.ai/v1",
+    }, false);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "mcp_servers") == null);
 }

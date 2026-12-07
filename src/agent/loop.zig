@@ -3,8 +3,9 @@ const message = @import("message.zig");
 const tool = @import("tool.zig");
 const provider = @import("../provider/provider.zig");
 const clock_mod = @import("../clock.zig");
+const instructions = @import("instructions.zig");
 
-pub const Status = enum { finished, step_limit, failed };
+pub const Status = enum { finished, step_limit, failed, cancelled };
 
 pub const Event = union(enum) {
     run_started,
@@ -39,6 +40,12 @@ pub const Conversation = struct {
     messages: *const fn (ptr: *anyopaque) []const message.Message,
 };
 
+/// Reads the session's plan before a step: the loop asks again every iteration, so an update lands at once.
+pub const PlanReader = struct {
+    ptr: *anyopaque,
+    read: *const fn (ptr: *anyopaque, allocator: std.mem.Allocator) anyerror![]const u8,
+};
+
 pub const Deps = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -51,6 +58,12 @@ pub const Deps = struct {
     system_prompt: []const u8 = provider.system_prompt,
     /// The session's working directory, handed to every tool call that does not name one.
     cwd: []const u8 = "",
+    /// The chat this run belongs to: the plan and the memories an agent keeps are filed against it.
+    session_id: []const u8 = "",
+    /// The session's plan, when the run has one to read.
+    plan: ?PlanReader = null,
+    /// Set while the person is cancelling: the next step stops, and a running command is killed with it.
+    cancel: ?*const std.atomic.Value(bool) = null,
 };
 
 pub const Outcome = struct {
@@ -67,24 +80,48 @@ pub fn run(deps: Deps) !Outcome {
     emit(deps.sink, .run_started);
 
     while (steps < deps.max_steps) {
+        if (stopped(deps)) {
+            // A cancellation is a visible line, not a silent stop: the chat must say why it ended.
+            const said = try deps.allocator.dupe(u8, "the run was cancelled");
+            append(deps, .{ .role = .@"error", .content = said, .at_ms = deps.clock.nowMs() }) catch {};
+            emit(deps.sink, .{ .run_finished = .{ .status = .cancelled, .text = said, .steps = steps } });
+            return .{ .status = .cancelled, .text = said, .steps = steps, .tool_calls = executed };
+        }
         steps += 1;
         var scratch = std.heap.ArenaAllocator.init(deps.allocator);
         defer scratch.deinit();
 
         const definitions = try deps.tools.definitions(scratch.allocator());
+        const system_prompt = try promptForStep(deps, scratch.allocator());
         const response = deps.model.ask(.{
             .allocator = scratch.allocator(),
             .io = deps.io,
-            .system_prompt = deps.system_prompt,
+            .system_prompt = system_prompt,
             .messages = deps.conversation.messages(deps.conversation.ptr),
             .tools = definitions,
         }) catch |err| {
-            emit(deps.sink, .{ .run_finished = .{ .status = .failed, .text = @errorName(err), .steps = steps } });
+            // A run that cannot ask must still answer the person: the transcript keeps the reason.
+            const said = failureSentence(scratch.allocator(), deps.model, err);
+            append(deps, .{ .role = .@"error", .content = said, .at_ms = deps.clock.nowMs() }) catch {};
+            emit(deps.sink, .{ .run_finished = .{ .status = .failed, .text = said, .steps = steps } });
             return err;
         };
 
         if (response.tool_calls.len == 0) {
-            try append(deps, .{ .role = .assistant, .content = response.text, .at_ms = deps.clock.nowMs() });
+            if (response.text.len == 0) {
+                // An empty turn is not an answer: saying so beats a chat that looks like it ignored you.
+                const said = "the model answered with nothing — check the model id and the endpoint";
+                append(deps, .{ .role = .@"error", .content = said, .at_ms = deps.clock.nowMs() }) catch {};
+                emit(deps.sink, .{ .run_finished = .{ .status = .failed, .text = said, .steps = steps } });
+                return error.ModelAnswerEmpty;
+            }
+            try append(deps, .{
+                .role = .assistant,
+                .content = response.text,
+                .reasoning = response.reasoning,
+                .reasoning_raw = response.reasoning_raw,
+                .at_ms = deps.clock.nowMs(),
+            });
             const text = try deps.allocator.dupe(u8, response.text);
             emit(deps.sink, .{ .run_finished = .{ .status = .finished, .text = text, .steps = steps } });
             return .{ .status = .finished, .text = text, .steps = steps, .tool_calls = executed };
@@ -93,6 +130,8 @@ pub fn run(deps: Deps) !Outcome {
         try append(deps, .{
             .role = .assistant,
             .content = response.text,
+            .reasoning = response.reasoning,
+            .reasoning_raw = response.reasoning_raw,
             .tool_calls = response.tool_calls,
             .at_ms = deps.clock.nowMs(),
         });
@@ -104,6 +143,7 @@ pub fn run(deps: Deps) !Outcome {
                 .io = deps.io,
                 .call = .{ .id = call.id, .name = call.name, .arguments = call.arguments },
                 .cwd = deps.cwd,
+                .session_id = deps.session_id,
             });
             executed += 1;
             emit(deps.sink, .{ .tool_finished = .{ .id = call.id, .name = call.name, .ok = outcome.ok, .output = outcome.output } });
@@ -121,9 +161,28 @@ pub fn run(deps: Deps) !Outcome {
     return .{ .status = .step_limit, .text = text, .steps = steps, .tool_calls = executed };
 }
 
+fn stopped(deps: Deps) bool {
+    const flag = deps.cancel orelse return false;
+    return flag.load(.acquire);
+}
+
+/// The system prompt for one step: the run's own prompt, with the session's plan under it when it has one.
+fn promptForStep(deps: Deps, allocator: std.mem.Allocator) ![]const u8 {
+    const reader = deps.plan orelse return deps.system_prompt;
+    const plan = reader.read(reader.ptr, allocator) catch "";
+    return instructions.withPlan(allocator, deps.system_prompt, plan);
+}
+
 fn append(deps: Deps, entry: message.Message) !void {
     try deps.conversation.append(deps.conversation.ptr, entry);
     emit(deps.sink, .{ .message_added = entry });
+}
+
+/// What a failed run says in the chat: the vendor's own words when the provider has them, the error name otherwise.
+fn failureSentence(allocator: std.mem.Allocator, model: provider.Provider, err: anyerror) []const u8 {
+    const detail = model.failure();
+    const what = if (detail.len > 0) detail else @errorName(err);
+    return std.fmt.allocPrint(allocator, "the model call failed — {s}", .{what}) catch "the model call failed";
 }
 
 fn emit(sink: ?Sink, event: Event) void {
@@ -308,6 +367,68 @@ test "a model failure ends the run as failed rather than as a silent success" {
     try std.testing.expectEqual(@as(usize, 1), collector.count(.run_finished));
 }
 
+test "a refused call leaves the reason in the chat instead of silence" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var transcript = Transcript.init(allocator);
+    defer transcript.deinit();
+    var collector = Collector{ .allocator = allocator };
+    var refusing = Refusing{};
+
+    const result = run(.{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .model = .{ .ptr = &refusing, .complete = refusingComplete, .detail = refusingDetail },
+        .tools = .{ .tools = &.{} },
+        .conversation = transcript.conversation(),
+        .clock = .{ .io = std.testing.io },
+        .sink = collector.sink(),
+    });
+
+    try std.testing.expectError(error.ModelRejected, result);
+    try std.testing.expectEqual(@as(usize, 1), transcript.entries.items.len);
+    try std.testing.expectEqual(message.Role.@"error", transcript.entries.items[0].role);
+    try std.testing.expect(std.mem.indexOf(u8, transcript.entries.items[0].content, "400: Model hulll isn't included") != null);
+    try std.testing.expectEqual(@as(usize, 1), collector.count(.message_added));
+}
+
+test "an empty answer is reported as a failure, not shown as a blank reply" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const steps = [_]provider.Response{.{ .text = "" }};
+    var scripted = @import("../provider/scripted.zig").Scripted.init(&steps);
+    var transcript = Transcript.init(allocator);
+    defer transcript.deinit();
+    var collector = Collector{ .allocator = allocator };
+
+    const result = run(.{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .model = scripted.asProvider(),
+        .tools = .{ .tools = &.{} },
+        .conversation = transcript.conversation(),
+        .clock = .{ .io = std.testing.io },
+        .sink = collector.sink(),
+    });
+
+    try std.testing.expectError(error.ModelAnswerEmpty, result);
+    try std.testing.expectEqual(@as(usize, 1), transcript.entries.items.len);
+    try std.testing.expectEqual(message.Role.@"error", transcript.entries.items[0].role);
+    try std.testing.expect(std.mem.indexOf(u8, transcript.entries.items[0].content, "answered with nothing") != null);
+}
+
+const Refusing = struct {};
+
+fn refusingComplete(_: *anyopaque, _: provider.Request) anyerror!provider.Response {
+    return error.ModelRejected;
+}
+
+fn refusingDetail(_: *anyopaque) []const u8 {
+    return "400: Model hulll isn't included in OpenCode Go";
+}
+
 const Broken = struct {};
 
 fn brokenComplete(_: *anyopaque, _: provider.Request) anyerror!provider.Response {
@@ -339,4 +460,33 @@ test "an unknown tool call is reported to the model as a failed tool, not as a c
 
     try std.testing.expectEqual(Status.finished, outcome.status);
     try std.testing.expect(std.mem.indexOf(u8, transcript.entries.items[1].content, "teleport") != null);
+}
+
+test "a cancelled run stops at the next step, says so, and never asks the model again" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const steps = [_]provider.Response{.{ .text = "should not be asked" }};
+    var scripted = @import("../provider/scripted.zig").Scripted.init(&steps);
+    var transcript = Transcript.init(allocator);
+    defer transcript.deinit();
+    var collector = Collector{ .allocator = allocator };
+    var cancel = std.atomic.Value(bool).init(true);
+
+    const outcome = try run(.{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .model = scripted.asProvider(),
+        .tools = .{ .tools = &.{} },
+        .conversation = transcript.conversation(),
+        .clock = .{ .io = std.testing.io },
+        .sink = collector.sink(),
+        .cancel = &cancel,
+    });
+
+    try std.testing.expectEqual(Status.cancelled, outcome.status);
+    try std.testing.expectEqualStrings("the run was cancelled", outcome.text);
+    try std.testing.expectEqual(@as(usize, 0), scripted.requests);
+    try std.testing.expectEqual(@as(usize, 1), collector.count(.run_finished));
+    try std.testing.expect(std.mem.indexOf(u8, transcript.entries.items[0].content, "cancelled") != null);
 }

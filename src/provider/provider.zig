@@ -18,6 +18,10 @@ pub const Request = struct {
 
 pub const Response = struct {
     text: []const u8 = "",
+    /// What the model said to itself before answering, when the vendor returns it.
+    reasoning: []const u8 = "",
+    /// Those thinking blocks as JSON, verbatim: only Anthropic demands them back, and only with their signatures.
+    reasoning_raw: []const u8 = "",
     tool_calls: []const message.ToolCall = &.{},
 };
 
@@ -25,11 +29,37 @@ pub const Response = struct {
 pub const Provider = struct {
     ptr: *anyopaque,
     complete: *const fn (ptr: *anyopaque, request: Request) anyerror!Response,
+    /// What the last failure actually said, so a chat can show the vendor's words instead of an error name.
+    detail: *const fn (ptr: *anyopaque) []const u8 = noDetail,
 
     pub fn ask(self: Provider, request: Request) !Response {
         return self.complete(self.ptr, request);
     }
+
+    pub fn failure(self: Provider) []const u8 {
+        return self.detail(self.ptr);
+    }
 };
+
+fn noDetail(_: *anyopaque) []const u8 {
+    return "";
+}
+
+/// The sentence inside a refused reply: `error.message`, `message`, or the body itself when it is not JSON.
+pub fn vendorMessage(body: []const u8, scratch: []u8) []const u8 {
+    var fba = std.heap.FixedBufferAllocator.init(scratch);
+    const document = std.json.parseFromSliceLeaky(std.json.Value, fba.allocator(), body, .{}) catch return body;
+    if (document != .object) return body;
+    const error_value = document.object.get("error") orelse document.object.get("message") orelse return body;
+    return switch (error_value) {
+        .string => |text| text,
+        .object => |map| switch (map.get("message") orelse return body) {
+            .string => |text| text,
+            else => body,
+        },
+        else => body,
+    };
+}
 
 pub const Failure = error{NoApiKey} || std.Io.Writer.Error || anyerror;
 

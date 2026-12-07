@@ -7,8 +7,8 @@ const view_model = @import("view_model.zig");
 const view = @import("view.zig");
 
 pub const Options = struct {
-    /// Where the backend answers. The one thing a run configures.
-    base_url: []const u8 = "http://127.0.0.1:8791",
+    /// Where the backend answers. The one thing a run configures, and the server's own default unless it is said.
+    base_url: []const u8 = api.default_base_url,
     /// A test installs its own transport, so the suite never touches a socket.
     transport: ?api.Transport = null,
     /// A test installs its own folder answer, so the suite never opens a dialog.

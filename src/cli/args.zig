@@ -1,7 +1,7 @@
 const std = @import("std");
 const config_mod = @import("../config.zig");
 
-pub const Verb = enum { serve, run, sessions, show, tools, mcp, help };
+pub const Verb = enum { serve, run, sessions, show, cancel, tools, mcp, help };
 
 pub const Parsed = struct {
     verb: Verb = .help,
@@ -9,6 +9,8 @@ pub const Parsed = struct {
     session_id: []const u8 = "",
     cwd: []const u8 = "",
     config_path: []const u8 = "",
+    /// The backend `cancel` talks to, when it is not this config's own host and port.
+    server: []const u8 = "",
     overrides: config_mod.Overrides = .{},
 };
 
@@ -24,7 +26,7 @@ pub fn parse(argv: []const []const u8) Failure!Parsed {
     while (index < argv.len) : (index += 1) {
         const argument = argv[index];
         if (!std.mem.startsWith(u8, argument, "--")) {
-            if (parsed.verb == .show) {
+            if (parsed.verb == .show or parsed.verb == .cancel) {
                 parsed.session_id = argument;
                 continue;
             }
@@ -61,6 +63,8 @@ pub fn parse(argv: []const []const u8) Failure!Parsed {
             parsed.prompt = value;
         } else if (std.mem.eql(u8, argument, "--session")) {
             parsed.session_id = value;
+        } else if (std.mem.eql(u8, argument, "--server")) {
+            parsed.server = value;
         } else if (std.mem.eql(u8, argument, "--cwd")) {
             parsed.cwd = value;
         } else {
@@ -76,6 +80,7 @@ fn verbOf(name: []const u8) ?Verb {
         .{ "run", Verb.run },
         .{ "sessions", Verb.sessions },
         .{ "show", Verb.show },
+        .{ "cancel", Verb.cancel },
         .{ "tools", Verb.tools },
         .{ "mcp", Verb.mcp },
         .{ "help", Verb.help },
@@ -94,11 +99,12 @@ pub const usage =
     \\  agent-pabrik run --prompt "…" [--cwd DIR] [--session ID] [--max-steps N]
     \\  agent-pabrik sessions
     \\  agent-pabrik show <session-id>
+    \\  agent-pabrik cancel <session-id> [--server URL]   (stop the run a server has in flight)
     \\  agent-pabrik tools
     \\  agent-pabrik mcp            (MCP over stdio: newline-delimited JSON-RPC on stdin/stdout)
     \\  agent-pabrik help
     \\
-    \\flags: --config FILE, --model M, --api-key K, --base-url URL
+    \\flags: --config FILE, --model M, --api-key K, --base-url URL, --server URL
     \\serve also answers MCP on POST /mcp; run/sessions/show/tools work without a server
     \\env:   AGENT_PABRIK_HOST, AGENT_PABRIK_PORT, AGENT_PABRIK_DATA_DIR,
     \\       AGENT_PABRIK_PROVIDER, AGENT_PABRIK_MODEL, AGENT_PABRIK_API_KEY,
@@ -143,4 +149,12 @@ test "a verb nobody implements is refused instead of guessed" {
 
 test "a flag with no value is refused instead of silently ignored" {
     try std.testing.expectError(error.MissingValue, parse(&.{ "serve", "--port" }));
+}
+
+test "cancel takes the session id positionally and a server to ask" {
+    const parsed = try parse(&.{ "cancel", "s_abc", "--server", "http://127.0.0.1:9000" });
+
+    try std.testing.expectEqual(Verb.cancel, parsed.verb);
+    try std.testing.expectEqualStrings("s_abc", parsed.session_id);
+    try std.testing.expectEqualStrings("http://127.0.0.1:9000", parsed.server);
 }

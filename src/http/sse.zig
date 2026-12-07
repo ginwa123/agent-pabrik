@@ -98,6 +98,17 @@ pub fn eventName(event: loop.Event) []const u8 {
     };
 }
 
+/// A tool result can be hundreds of kilobytes; the stream is a notification, and the transcript keeps the record.
+pub const max_stream_text = 4000;
+
+/// Cut a text to the stream's ceiling on a character boundary, so a pane never receives half a glyph.
+fn cutText(text: []const u8, max: usize) []const u8 {
+    if (text.len <= max) return text;
+    var end = max;
+    while (end > 0 and (text[end] & 0xC0) == 0x80) end -= 1;
+    return text[0..end];
+}
+
 pub fn renderEvent(allocator: std.mem.Allocator, session_id: []const u8, event: loop.Event) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
@@ -108,8 +119,19 @@ pub fn renderEvent(allocator: std.mem.Allocator, session_id: []const u8, event: 
     switch (event) {
         .run_started => {},
         .message_added => |entry| {
+            const said = if (entry.role == .tool) cutText(entry.content, max_stream_text) else entry.content;
             try out.writer.writeAll(",\"message\":");
-            try std.json.Stringify.value(entry, .{}, &out.writer);
+            if (said.ptr == entry.content.ptr and said.len == entry.content.len) {
+                var trimmed = entry;
+                // A reasoning trace can be longer than any answer: the stream carries its head, the chat keeps the rest.
+                trimmed.reasoning = cutText(entry.reasoning, max_stream_text);
+                try std.json.Stringify.value(trimmed, .{}, &out.writer);
+            } else {
+                var trimmed = entry;
+                trimmed.content = said;
+                trimmed.reasoning = cutText(entry.reasoning, max_stream_text);
+                try std.json.Stringify.value(trimmed, .{}, &out.writer);
+            }
         },
         .tool_started => |started| {
             try out.writer.writeAll(",\"call_id\":");
@@ -127,7 +149,7 @@ pub fn renderEvent(allocator: std.mem.Allocator, session_id: []const u8, event: 
             try out.writer.writeAll(",\"ok\":");
             try out.writer.print("{s}", .{if (finished.ok) "true" else "false"});
             try out.writer.writeAll(",\"output\":");
-            try std.json.Stringify.value(finished.output, .{}, &out.writer);
+            try std.json.Stringify.value(cutText(finished.output, max_stream_text), .{}, &out.writer);
         },
         .run_finished => |finished| {
             try out.writer.writeAll(",\"status\":");

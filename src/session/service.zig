@@ -41,7 +41,8 @@ pub const Session = struct {
         self.model = try arena.dupe(u8, row.model);
         self.provider = try arena.dupe(u8, row.provider);
         self.cwd = try arena.dupe(u8, row.cwd);
-        for (history) |entry| try self.entries.append(arena, entry);
+        // The history is read into a scratch arena that dies with the load, so every entry is copied here.
+        for (history) |entry| try self.entries.append(arena, try message.dupe(arena, entry));
         return self;
     }
 
@@ -95,6 +96,10 @@ pub const Service = struct {
     provider: []const u8,
     live: std.StringHashMap(*Session),
     running: std.StringHashMap(void),
+    /// The turns typed while a run was in flight, in the order they arrived: the next run spends them.
+    queued: std.StringHashMap(std.ArrayList([]u8)),
+    /// One flag per run in flight: the loop and the shell watchdog both poll the same pointer.
+    cancels: std.StringHashMap(*std.atomic.Value(bool)),
     mutex: std.Io.Mutex = .init,
 
     pub fn init(
@@ -116,6 +121,8 @@ pub const Service = struct {
             .provider = provider,
             .live = std.StringHashMap(*Session).init(allocator),
             .running = std.StringHashMap(void).init(allocator),
+            .queued = std.StringHashMap(std.ArrayList([]u8)).init(allocator),
+            .cancels = std.StringHashMap(*std.atomic.Value(bool)).init(allocator),
         };
     }
 
@@ -129,6 +136,19 @@ pub const Service = struct {
         var pending = self.running.iterator();
         while (pending.next()) |entry| self.allocator.free(entry.key_ptr.*);
         self.running.deinit();
+        var waiting = self.queued.iterator();
+        while (waiting.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            for (entry.value_ptr.items) |content| self.allocator.free(content);
+            entry.value_ptr.deinit(self.allocator);
+        }
+        self.queued.deinit();
+        var stopping = self.cancels.iterator();
+        while (stopping.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            self.allocator.destroy(entry.value_ptr.*);
+        }
+        self.cancels.deinit();
     }
 
     pub fn create(self: *Service, title: []const u8, cwd: []const u8, model: []const u8) !*Session {
@@ -202,13 +222,104 @@ pub const Service = struct {
         defer self.mutex.unlock(self.io);
         if (self.running.contains(id)) return false;
         try self.running.put(try self.allocator.dupe(u8, id), {});
+        const flag = try self.allocator.create(std.atomic.Value(bool));
+        flag.* = std.atomic.Value(bool).init(false);
+        errdefer self.allocator.destroy(flag);
+        try self.cancels.put(try self.allocator.dupe(u8, id), flag);
         return true;
+    }
+
+    /// Ask the run in flight on this chat to stop; false when nothing was running.
+    pub fn cancel(self: *Service, id: []const u8) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const flag = self.cancels.get(id) orelse return false;
+        flag.store(true, .release);
+        return true;
+    }
+
+    /// The flag a run polls, or null when no run is in flight.
+    pub fn cancelToken(self: *Service, id: []const u8) ?*const std.atomic.Value(bool) {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.cancels.get(id);
+    }
+
+    /// Keep a turn that arrived while the agent was working: it is appended, in order, when that run ends.
+    pub fn queueTurn(self: *Service, id: []const u8, content: []const u8) !void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const entry = try self.queued.getOrPut(id);
+        if (!entry.found_existing) {
+            entry.key_ptr.* = try self.allocator.dupe(u8, id);
+            entry.value_ptr.* = .empty;
+        }
+        try entry.value_ptr.append(self.allocator, try self.allocator.dupe(u8, content));
+    }
+
+    /// Take the turns waiting on one chat, in the order they arrived: the caller appends and runs them.
+    pub fn takeQueued(self: *Service, allocator: std.mem.Allocator, id: []const u8) ![]const []const u8 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const removed = self.queued.fetchRemove(id) orelse return &.{};
+        self.allocator.free(removed.key);
+        var held = removed.value;
+        const turns = try allocator.alloc([]const u8, held.items.len);
+        @memcpy(turns, held.items);
+        held.deinit(self.allocator);
+        return turns;
     }
 
     pub fn endRun(self: *Service, id: []const u8) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.running.fetchRemove(id)) |removed| self.allocator.free(removed.key);
+        if (self.cancels.fetchRemove(id)) |removed| {
+            self.allocator.free(removed.key);
+            self.allocator.destroy(removed.value);
+        }
+    }
+
+    /// Whether a run is in flight right now: the fact the window reads instead of guessing from the transcript.
+    pub fn isRunning(self: *Service, id: []const u8) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.running.contains(id);
+    }
+};
+
+/// An allocator that scrawls over what it is handed back: a string kept past its owner reads as noise, not luck.
+const Scrub = struct {
+    child: std.mem.Allocator,
+
+    fn allocator(self: *Scrub) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = alloc,
+            .resize = resize,
+            .remap = remap,
+            .free = free,
+        } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *Scrub = @ptrCast(@alignCast(ctx));
+        return self.child.vtable.alloc(self.child.ptr, len, alignment, ret_addr);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *Scrub = @ptrCast(@alignCast(ctx));
+        return self.child.vtable.resize(self.child.ptr, memory, alignment, new_len, ret_addr);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *Scrub = @ptrCast(@alignCast(ctx));
+        return self.child.vtable.remap(self.child.ptr, memory, alignment, new_len, ret_addr);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *Scrub = @ptrCast(@alignCast(ctx));
+        @memset(memory, 0xAA);
+        self.child.vtable.free(self.child.ptr, memory, alignment, ret_addr);
     }
 };
 
@@ -259,6 +370,44 @@ test "a message appended to a session is readable after the session is reloaded 
     const reloaded = (try service.load(session.id)).?;
     try std.testing.expectEqual(@as(usize, 1), reloaded.entries.items.len);
     try std.testing.expectEqualStrings("hello there", reloaded.entries.items[0].content);
+}
+
+test "a chat read back from the database keeps its words after the load's memory is gone" {
+    var fixture = try Fixture.init(std.testing.allocator);
+    defer fixture.deinit();
+    var first = fixture.service(std.testing.allocator);
+    defer first.deinit();
+    const session = try first.create("chat", "", "");
+    try session.conversation().append(session.conversation().ptr, .{ .role = .user, .content = "hello there", .at_ms = 100 });
+    try session.conversation().append(session.conversation().ptr, .{ .role = .assistant, .content = "on it", .at_ms = 101 });
+
+    // A second service has none of that in memory: the transcript comes from SQLite, read into memory that dies.
+    var scrub = Scrub{ .child = std.testing.allocator };
+    const store = store_mod.Store{ .allocator = std.testing.allocator, .db = &fixture.temp.db };
+    var second = Service.init(scrub.allocator(), std.testing.io, store, .{ .io = std.testing.io }, &fixture.generator, "m", "p");
+    defer second.deinit();
+
+    const loaded = (try second.load(session.id)).?;
+    const transcript = try loaded.transcript(std.testing.allocator);
+    defer std.testing.allocator.free(transcript);
+
+    try std.testing.expectEqual(@as(usize, 2), transcript.len);
+    try std.testing.expectEqualStrings("hello there", transcript[0].content);
+    try std.testing.expectEqualStrings("on it", transcript[1].content);
+}
+
+test "a session reports a run in flight while one is claimed" {
+    var fixture = try Fixture.init(std.testing.allocator);
+    defer fixture.deinit();
+    var service = fixture.service(std.testing.allocator);
+    defer service.deinit();
+    const session = try service.create("busy", "", "");
+
+    try std.testing.expect(!service.isRunning(session.id));
+    _ = try service.beginRun(session.id);
+    try std.testing.expect(service.isRunning(session.id));
+    service.endRun(session.id);
+    try std.testing.expect(!service.isRunning(session.id));
 }
 
 test "a run in flight refuses a second one on the same session" {
@@ -312,4 +461,29 @@ test "the listing shows the newest session first" {
 
     try std.testing.expectEqual(@as(usize, 2), rows.len);
     try std.testing.expect(!std.mem.eql(u8, older.id, newer.id));
+}
+
+test "a run in flight can be cancelled, and a finished run cannot" {
+    var fixture = try Fixture.init(std.testing.allocator);
+    defer fixture.deinit();
+    var service = fixture.service(std.testing.allocator);
+    defer service.deinit();
+    const session = try service.create("cancellable", "", "");
+
+    // Nothing is running yet, so there is nothing to stop.
+    try std.testing.expect(!service.cancel(session.id));
+    try std.testing.expect(service.cancelToken(session.id) == null);
+
+    _ = try service.beginRun(session.id);
+    const token = service.cancelToken(session.id).?;
+    try std.testing.expect(!token.load(.acquire));
+    try std.testing.expect(service.cancel(session.id));
+    try std.testing.expect(token.load(.acquire));
+
+    // The flag belongs to that run; the next one starts uncancelled.
+    service.endRun(session.id);
+    try std.testing.expect(!service.cancel(session.id));
+    _ = try service.beginRun(session.id);
+    try std.testing.expect(!service.cancelToken(session.id).?.load(.acquire));
+    service.endRun(session.id);
 }

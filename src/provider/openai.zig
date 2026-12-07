@@ -9,11 +9,23 @@ pub const OpenAi = struct {
     base_url: []const u8,
     api_key: []const u8,
     model: []const u8,
+    /// The conversation this run belongs to: opencode.ai routes and caches on it.
+    session_id: []const u8 = "",
     timeout_ms: u32 = 120_000,
     temperature: ?f32 = null,
+    /// How hard a reasoning model thinks ("low", "medium", "high"): sent verbatim, and only when the entry names one.
+    reasoning_effort: []const u8 = "",
+    /// The vendor's own answer to a refused call, kept so the chat can say it instead of "rejected".
+    last_error: [512]u8 = [_]u8{0} ** 512,
+    last_error_len: usize = 0,
 
     pub fn asProvider(self: *OpenAi) provider.Provider {
-        return .{ .ptr = self, .complete = complete };
+        return .{ .ptr = self, .complete = complete, .detail = detail };
+    }
+
+    fn detail(ptr: *anyopaque) []const u8 {
+        const self: *OpenAi = @ptrCast(@alignCast(ptr));
+        return self.last_error[0..self.last_error_len];
     }
 
     fn complete(ptr: *anyopaque, request: provider.Request) anyerror!provider.Response {
@@ -23,18 +35,41 @@ pub const OpenAi = struct {
         const body = try renderBody(request.allocator, self.*, request);
         const url = try std.fmt.allocPrint(request.allocator, "{s}/chat/completions", .{self.base_url});
         const authorization = try std.fmt.allocPrint(request.allocator, "Bearer {s}", .{self.api_key});
-        const headers = [_]kc.Header{
-            .{ .name = "Content-Type", .value = "application/json" },
-            .{ .name = "Authorization", .value = authorization },
-        };
+        var headers: [3]kc.Header = undefined;
+        var count: usize = 0;
+        headers[count] = .{ .name = "Content-Type", .value = "application/json" };
+        count += 1;
+        headers[count] = .{ .name = "Authorization", .value = authorization };
+        count += 1;
+        if (self.session_id.len > 0 and isOpenCodeHost(self.base_url)) {
+            headers[count] = .{ .name = "x-opencode-session", .value = self.session_id };
+            count += 1;
+        }
 
         var client = kc.Client.init(request.allocator);
-        const response = kc.post(&client, url, body, &headers, .{ .timeout_ms = self.timeout_ms }) catch return error.ModelUnreachable;
+        const response = kc.post(&client, url, body, headers[0..count], .{ .timeout_ms = self.timeout_ms }) catch return error.ModelUnreachable;
         defer response.deinit(request.allocator);
-        if (response.status_code < 200 or response.status_code > 299) return error.ModelRejected;
+        if (response.status_code < 200 or response.status_code > 299) {
+            self.noteFailure(response.status_code, response.body);
+            return error.ModelRejected;
+        }
         return parseResponse(request.allocator, response.body) catch error.ModelReplyUnreadable;
     }
+
+    fn noteFailure(self: *OpenAi, status: u16, body: []const u8) void {
+        var scratch: [4096]u8 = undefined;
+        const said = std.mem.trim(u8, provider.vendorMessage(body, &scratch), " \t\r\n");
+        // The status is always readable: the words are cut rather than the sentence losing its head.
+        const words = said[0..@min(said.len, self.last_error.len - 8)];
+        const written = std.fmt.bufPrint(&self.last_error, "{d}: {s}", .{ status, words }) catch "";
+        self.last_error_len = written.len;
+    }
 };
+
+/// Their Go gateway refuses a request that carries no session, so the header goes to that host and no other.
+fn isOpenCodeHost(base_url: []const u8) bool {
+    return std.mem.indexOf(u8, base_url, "//opencode.ai/") != null;
+}
 
 /// The request body a `/chat/completions` endpoint expects, built from the transcript the agent keeps.
 pub fn renderBody(allocator: std.mem.Allocator, config: OpenAi, request: provider.Request) ![]u8 {
@@ -45,6 +80,11 @@ pub fn renderBody(allocator: std.mem.Allocator, config: OpenAi, request: provide
     try writer.writeAll("{\"model\":");
     try std.json.Stringify.value(config.model, .{}, writer);
     if (config.temperature) |value| try writer.print(",\"temperature\":{d}", .{value});
+    // The one reasoning knob a chat-completions body takes: `thinking`/`enable_thinking` are not part of this protocol.
+    if (config.reasoning_effort.len > 0) {
+        try writer.writeAll(",\"reasoning_effort\":");
+        try std.json.Stringify.value(config.reasoning_effort, .{}, writer);
+    }
     try writer.writeAll(",\"messages\":[");
 
     var written: usize = 0;
@@ -55,6 +95,8 @@ pub fn renderBody(allocator: std.mem.Allocator, config: OpenAi, request: provide
         written += 1;
     }
     for (request.messages) |entry| {
+        // A note about a failed run lives in the transcript for the person, never for the vendor.
+        if (entry.role == .@"error") continue;
         if (written > 0) try writer.writeAll(",");
         try writeMessage(writer, entry);
         written += 1;
@@ -136,20 +178,26 @@ pub fn parseResponse(allocator: std.mem.Allocator, bytes: []const u8) !provider.
         .string => |value| value,
         else => "",
     };
-    const calls_value = reply.get("tool_calls") orelse return .{ .text = text };
+    // A reasoning model says what it is doing in a field of its own: `reasoning_content` on most, `reasoning` on the rest.
+    const reasoning: []const u8 = blk: {
+        const said = textOf(reply.get("reasoning_content"));
+        if (said.len > 0) break :blk said;
+        break :blk textOf(reply.get("reasoning"));
+    };
+    const calls_value = reply.get("tool_calls") orelse return .{ .text = text, .reasoning = reasoning };
     const call_items = switch (calls_value) {
         .array => |list| list.items,
-        else => return .{ .text = text },
+        else => return .{ .text = text, .reasoning = reasoning },
     };
     const calls = try allocator.alloc(message.ToolCall, call_items.len);
     for (call_items, 0..) |item, index| {
         const object = switch (item) {
             .object => |map| map,
-            else => return .{ .text = text },
+            else => return .{ .text = text, .reasoning = reasoning },
         };
         const function = switch (object.get("function") orelse std.json.Value{ .null = {} }) {
             .object => |map| map,
-            else => return .{ .text = text },
+            else => return .{ .text = text, .reasoning = reasoning },
         };
         calls[index] = .{
             .id = textOf(object.get("id")),
@@ -157,7 +205,7 @@ pub fn parseResponse(allocator: std.mem.Allocator, bytes: []const u8) !provider.
             .arguments = textOf(function.get("arguments")),
         };
     }
-    return .{ .text = text, .tool_calls = calls };
+    return .{ .text = text, .reasoning = reasoning, .tool_calls = calls };
 }
 
 fn textOf(value: ?std.json.Value) []const u8 {
@@ -166,6 +214,59 @@ fn textOf(value: ?std.json.Value) []const u8 {
         .string => |text| text,
         else => "",
     };
+}
+
+test "a reply that thinks comes back with its reasoning beside its text" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const body = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"2 + 2 equals 4.\",\"reasoning_content\":\"We need one short sentence.\"}}]}";
+
+    const response = try parseResponse(arena.allocator(), body);
+
+    try std.testing.expectEqualStrings("2 + 2 equals 4.", response.text);
+    try std.testing.expectEqualStrings("We need one short sentence.", response.reasoning);
+}
+
+test "the effort a model entry asks for is the one on the wire" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const asked = try renderBody(allocator, .{ .base_url = "http://x", .api_key = "k", .model = "m", .reasoning_effort = "high" }, .{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .messages = &.{},
+    });
+    try std.testing.expect(std.mem.indexOf(u8, asked, "\"reasoning_effort\":\"high\"") != null);
+
+    // A model that names no effort gets no field at all, so a plain vendor is never handed a knob it does not know.
+    const quiet = try renderBody(allocator, .{ .base_url = "http://x", .api_key = "k", .model = "m" }, .{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .messages = &.{},
+    });
+    try std.testing.expect(std.mem.indexOf(u8, quiet, "reasoning") == null);
+}
+
+test "a reply's reasoning is for the chat, never for the vendor" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const messages = [_]message.Message{
+        .{ .role = .user, .content = "what is 2+2" },
+        .{ .role = .assistant, .content = "4", .reasoning = "the person wants the number alone" },
+    };
+
+    const body = try renderBody(allocator, .{ .base_url = "http://x", .api_key = "k", .model = "m" }, .{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .messages = &messages,
+    });
+
+    // DeepSeek's own API 400s on a replayed `reasoning_content`; the answer is all the vendor needs.
+    try std.testing.expect(std.mem.indexOf(u8, body, "reasoning_content") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "the person wants the number alone") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"content\":\"4\"") != null);
 }
 
 test "a reply that only speaks comes back as text with no tool calls" {
@@ -245,6 +346,36 @@ test "the tool schema reaches the model as JSON it can read" {
 
     try std.testing.expectEqualStrings("command", definition.get("name").?.string);
     try std.testing.expectEqualStrings("object", definition.get("parameters").?.object.get("type").?.string);
+}
+
+test "a refused call keeps the vendor's own sentence, not just its status" {
+    var scratch: [4096]u8 = undefined;
+    const body = "{\"type\":\"error\",\"error\":{\"type\":\"MissingSessionID\",\"message\":\"Request is missing x-opencode-session\"}}";
+
+    try std.testing.expectEqualStrings("Request is missing x-opencode-session", provider.vendorMessage(body, &scratch));
+    try std.testing.expectEqualStrings("words without json", provider.vendorMessage("words without json", &scratch));
+}
+
+test "a note about a failed run never reaches the vendor" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const messages = [_]message.Message{
+        .{ .role = .user, .content = "list the files" },
+        .{ .role = .@"error", .content = "the model call failed — 400: nope" },
+        .{ .role = .user, .content = "try again" },
+    };
+
+    const body = try renderBody(allocator, .{ .base_url = "http://x", .api_key = "k", .model = "m" }, .{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .messages = &messages,
+    });
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, allocator, body, .{ .allocate = .alloc_always });
+    const wire_messages = parsed.object.get("messages").?.array.items;
+
+    try std.testing.expectEqual(@as(usize, 3), wire_messages.len);
+    try std.testing.expect(std.mem.indexOf(u8, body, "the model call failed") == null);
 }
 
 test "a provider with no api key says so instead of calling an endpoint" {

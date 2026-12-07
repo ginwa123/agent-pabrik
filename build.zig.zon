@@ -16,8 +16,8 @@
         },
         // The window's toolkit: Cocoa/Metal on macOS, Wayland on Linux, Win32 on Windows.
         .glinlandui = .{
-            .url = "git+https://github.com/ginwa123/glinlandui.git#c695c63d0e9cfbb9afb8f611e66b375d38a82ac6",
-            .hash = "glinlandui-0.0.0-ngP3Rpe6PAB_GmNFkRn1aAJg8ByP6FqSNtFheaAkWrTe",
+            .url = "git+https://github.com/ginwa123/glinlandui.git#5cc797231a0a6708a1687751e738cf375dec3450",
+            .hash = "glinlandui-0.0.0-ngP3Ro6fPgDWv9Gx26Q-xgs4ajlf5AWZyWV_j9dPg_6S",
         },
         // The lint gate: `zig build zginlint:check` must report 0 findings over src, ui and build.zig.
         .zginlint = .{

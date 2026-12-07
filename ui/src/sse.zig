@@ -13,12 +13,18 @@ pub const Event = struct {
     role: [16]u8 = undefined,
     text_len: usize = 0,
     text: [2048]u8 = undefined,
+    /// What the model said to itself before this turn: the head of it, dimmed above the answer.
+    reasoning_len: usize = 0,
+    reasoning: [1024]u8 = undefined,
     tool_len: usize = 0,
     tool: [64]u8 = undefined,
     args_len: usize = 0,
     args: [384]u8 = undefined,
     status_len: usize = 0,
     status: [16]u8 = undefined,
+    /// The call this message answers (or the id of the call the turn asked for), so the two halves meet on one line.
+    call_id_len: usize = 0,
+    call_id: [64]u8 = undefined,
     /// The turn asked for a tool, so its text is the call rather than an answer.
     has_calls: bool = false,
 
@@ -28,6 +34,10 @@ pub const Event = struct {
 
     pub fn textText(self: *const Event) []const u8 {
         return self.text[0..self.text_len];
+    }
+
+    pub fn reasoningText(self: *const Event) []const u8 {
+        return self.reasoning[0..self.reasoning_len];
     }
 
     pub fn toolText(self: *const Event) []const u8 {
@@ -40,6 +50,10 @@ pub const Event = struct {
 
     pub fn statusText(self: *const Event) []const u8 {
         return self.status[0..self.status_len];
+    }
+
+    pub fn callIdText(self: *const Event) []const u8 {
+        return self.call_id[0..self.call_id_len];
     }
 };
 
@@ -322,10 +336,13 @@ pub fn parseFrame(arena: std.mem.Allocator, name: []const u8, data: []const u8) 
         event.kind = .message;
         event.role_len = copy(event.role[0..], message.role);
         event.text_len = copy(event.text[0..], message.content);
+        event.reasoning_len = copy(event.reasoning[0..], message.reasoning);
+        event.call_id_len = copy(event.call_id[0..], message.tool_call_id);
         if (message.tool_calls.len > 0) {
             event.has_calls = true;
             event.tool_len = copy(event.tool[0..], message.tool_calls[0].name);
             event.args_len = copy(event.args[0..], message.tool_calls[0].arguments);
+            event.call_id_len = copy(event.call_id[0..], message.tool_calls[0].id);
         }
         return event;
     }

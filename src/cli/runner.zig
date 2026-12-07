@@ -1,4 +1,5 @@
 const std = @import("std");
+const kc = @import("kabelweb").client;
 const args_mod = @import("args.zig");
 const config_mod = @import("../config.zig");
 const app_mod = @import("../app.zig");
@@ -9,6 +10,12 @@ const tool = @import("../agent/tool.zig");
 const command = @import("../tools/command.zig");
 const mcp = @import("../mcp/server.zig");
 const mcp_stdio = @import("../mcp/stdio.zig");
+const mcp_pool = @import("../mcp/pool.zig");
+const catalog_tools = @import("../tools/catalog_tools.zig");
+const process_tool = @import("../tools/process_tool.zig");
+const file_tools = @import("../tools/file_tools.zig");
+const plan_tools = @import("../tools/plan_tools.zig");
+const memory_tools = @import("../tools/memory_tools.zig");
 const log_mod = @import("../log.zig");
 
 pub const Streams = struct {
@@ -36,7 +43,8 @@ pub fn run(
             try streams.stderr.writeAll(args_mod.usage);
             return 0;
         },
-        .tools => return listTools(allocator, io, streams),
+        .tools => return listTools(allocator, io, environ, parsed, streams),
+        .cancel => return cancelRun(allocator, io, environ, parsed, streams),
         .mcp => return serveMcp(allocator, io, streams),
         else => {},
     }
@@ -50,6 +58,8 @@ pub fn run(
         return 1;
     };
     defer app.deinit();
+    // Everything that spawns inherits this process's environment, plus a call's own variables.
+    app.useEnvironment(environ);
 
     return switch (parsed.verb) {
         .serve => blk: {
@@ -88,6 +98,8 @@ fn resolveConfig(
         };
         config.applyFile(file);
     } else |_| {}
+    // The same path is where a settings change lands, so a restart finds what the window saved.
+    config.config_path = path;
 
     config.fromEnvironment(environ);
     config.applyOverrides(parsed.overrides);
@@ -184,31 +196,103 @@ fn showSession(gpa: std.mem.Allocator, app: *app_mod.App, parsed: args_mod.Parse
         if (index > 0) try out.writer.writeAll(",");
         try std.json.Stringify.value(entry, .{}, &out.writer);
     }
-    try out.writer.writeAll("]}");
+    try out.writer.print("],\"running\":{s}}}", .{if (app.sessions.isRunning(parsed.session_id)) "true" else "false"});
     try streams.stdout.writeAll(out.written());
     try streams.stdout.writeAll("\n");
     return 0;
 }
 
-fn listTools(gpa: std.mem.Allocator, io: std.Io, streams: Streams) !u8 {
+/// `cancel` asks a running server to stop one chat's run: the one intent a fresh CLI process cannot reach itself.
+fn cancelRun(gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ.Map, parsed: args_mod.Parsed, streams: Streams) !u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const allocator = arena.allocator();
-    var runner = command.Runner.init(io, .{});
-    const tools = [_]tool.Tool{runner.asTool()};
-    const registry: tool.Registry = .{ .tools = &tools };
-    const definitions = try registry.definitions(allocator);
+    if (parsed.session_id.len == 0) {
+        try streams.stderr.writeAll("agent-pabrik: cancel needs a session id\n");
+        return 2;
+    }
+    const config = try resolveConfig(allocator, io, environ, parsed, streams);
+    const base = if (parsed.server.len > 0)
+        parsed.server
+    else
+        try std.fmt.allocPrint(allocator, "http://{s}:{d}", .{ config.host, config.port });
+    const url = try std.fmt.allocPrint(allocator, "{s}/api/sessions/{s}/run", .{ base, parsed.session_id });
 
-    const body = try json.stringify(allocator, .{ .tools = definitions });
-    try streams.stdout.writeAll(body);
+    var client = kc.Client.init(allocator);
+    const response = kc.delete(&client, url, &.{}, .{ .timeout_ms = 10_000 }) catch {
+        try streams.stderr.print("agent-pabrik: {s} could not be reached\n", .{base});
+        return 1;
+    };
+    defer response.deinit(allocator);
+    // The server's own answer, because stdout is the machine channel.
+    try streams.stdout.writeAll(response.body);
+    try streams.stdout.writeAll("\n");
+    return if (response.status_code >= 200 and response.status_code < 300) 0 else 1;
+}
+
+/// `tools` prints the surface a run would expose: `command`, the catalog tools when there is a catalog, every MCP tool.
+fn listTools(gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ.Map, parsed: args_mod.Parsed, streams: Streams) !u8 {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const config = try resolveConfig(allocator, io, environ, parsed, streams);
+    // The same pool the server dials, so what this prints is what a run would really have.
+    var pool = try mcp_pool.Pool.connect(allocator, io, config.mcp_servers);
+    defer pool.deinit();
+    var known = pool.catalog();
+    var search: catalog_tools.Search = .{ .catalog = &known };
+    var view: catalog_tools.View = .{ .catalog = &known };
+    var call: catalog_tools.Call = .{ .catalog = &known };
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    const writer = &out.writer;
+    try writer.writeAll("{\"tools\":[");
+    var written: usize = 0;
+    var definitions: [app_mod.builtin_tools]tool.Definition = undefined;
+    for (app_mod.builtinDefinitions(&definitions)) |definition| try writeTool(writer, definition, "builtin", "", &written);
+    // The browsing tools are exposed only when there is something to browse, exactly as a run decides.
+    if (!known.isEmpty()) {
+        try writeTool(writer, search.asTool().definition, "builtin", "", &written);
+        try writeTool(writer, view.asTool().definition, "builtin", "", &written);
+        try writeTool(writer, call.asTool().definition, "builtin", "", &written);
+        for (known.entries) |entry| try writeTool(writer, entry.tool.definition, "mcp", entry.server, &written);
+    }
+    try writer.writeAll("],\"failed_servers\":[");
+    for (pool.failures.items, 0..) |failure, index| {
+        if (index > 0) try writer.writeAll(",");
+        try writer.writeAll("{\"name\":");
+        try std.json.Stringify.value(failure.server, .{}, writer);
+        try writer.writeAll(",\"reason\":");
+        try std.json.Stringify.value(failure.reason, .{}, writer);
+        try writer.writeAll("}");
+    }
+    try writer.writeAll("]}");
+    try streams.stdout.writeAll(out.written());
     try streams.stdout.writeAll("\n");
     return 0;
+}
+
+fn writeTool(writer: *std.Io.Writer, definition: tool.Definition, kind: []const u8, server_name: []const u8, written: *usize) !void {
+    if (written.* > 0) try writer.writeAll(",");
+    written.* += 1;
+    try writer.writeAll("{\"name\":");
+    try std.json.Stringify.value(definition.name, .{}, writer);
+    try writer.writeAll(",\"description\":");
+    try std.json.Stringify.value(definition.description, .{}, writer);
+    try writer.writeAll(",\"parameters\":");
+    try writer.writeAll(definition.parameters);
+    try writer.writeAll(",\"kind\":");
+    try std.json.Stringify.value(kind, .{}, writer);
+    try writer.writeAll(",\"server\":");
+    try std.json.Stringify.value(server_name, .{}, writer);
+    try writer.writeAll("}");
 }
 
 /// `mcp` is the stdio transport: newline-delimited JSON-RPC on stdin/stdout, the way an MCP client speaks.
 fn serveMcp(gpa: std.mem.Allocator, io: std.Io, streams: Streams) !u8 {
     var runner = command.Runner.init(io, .{});
-    const tools = [_]tool.Tool{runner.asTool()};
+    // The stateless tools only: a stdio server has no session, so the plan and the notes have nowhere to go.
+    const tools = [_]tool.Tool{ runner.asTool(), file_tools.ReadFile.asTool(), file_tools.WriteFile.asTool(), file_tools.TextReplace.asTool(), file_tools.RemoveFile.asTool() };
     const dispatcher = mcp.Dispatcher{ .tools = .{ .tools = &tools }, .io = io };
     return mcp_stdio.serve(dispatcher, gpa, streams.stdin, streams.stdout, streams.stderr);
 }
@@ -231,10 +315,10 @@ const CliSink = struct {
     }
 };
 
-test "tools prints one JSON object naming the command tool" {
+test "tools prints one JSON object naming every built-in a run carries" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var output_buffer: [4096]u8 = undefined;
+    var output_buffer: [65536]u8 = undefined;
     var output = std.Io.Writer.fixed(&output_buffer);
     var error_buffer: [1024]u8 = undefined;
     var errors = std.Io.Writer.fixed(&error_buffer);
@@ -251,14 +335,24 @@ test "tools prints one JSON object naming the command tool" {
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), output.buffered(), .{ .allocate = .alloc_always });
 
     try std.testing.expectEqual(@as(u8, 0), code);
-    try std.testing.expectEqual(@as(usize, 1), parsed.object.get("tools").?.array.items.len);
-    try std.testing.expectEqualStrings("command", parsed.object.get("tools").?.array.items[0].object.get("name").?.string);
+    const listed = parsed.object.get("tools").?.array.items;
+    try std.testing.expectEqual(app_mod.builtin_tools, listed.len);
+    try std.testing.expectEqualStrings("command", listed[0].object.get("name").?.string);
+    try std.testing.expectEqualStrings("process", listed[1].object.get("name").?.string);
+    try std.testing.expectEqualStrings("read_file", listed[2].object.get("name").?.string);
+    try std.testing.expectEqualStrings("write_file", listed[3].object.get("name").?.string);
+    try std.testing.expectEqualStrings("text_replace", listed[4].object.get("name").?.string);
+    try std.testing.expectEqualStrings("remove_file", listed[5].object.get("name").?.string);
+    try std.testing.expectEqualStrings("get_plan", listed[6].object.get("name").?.string);
+    try std.testing.expectEqualStrings("update_plan", listed[7].object.get("name").?.string);
+    try std.testing.expectEqualStrings("save_memory", listed[8].object.get("name").?.string);
+    try std.testing.expectEqualStrings("load_memory", listed[9].object.get("name").?.string);
 }
 
 test "mcp answers one request from stdin on stdout" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var output_buffer: [4096]u8 = undefined;
+    var output_buffer: [65536]u8 = undefined;
     var output = std.Io.Writer.fixed(&output_buffer);
     var error_buffer: [1024]u8 = undefined;
     var errors = std.Io.Writer.fixed(&error_buffer);
@@ -275,7 +369,11 @@ test "mcp answers one request from stdin on stdout" {
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), output.buffered(), .{ .allocate = .alloc_always });
 
     try std.testing.expectEqual(@as(u8, 0), code);
-    try std.testing.expectEqual(@as(usize, 1), parsed.object.get("result").?.object.get("tools").?.array.items.len);
+    // The stateless surface: the shell, and the four tools that only touch files.
+    const listed = parsed.object.get("result").?.object.get("tools").?.array.items;
+    try std.testing.expectEqual(@as(usize, 5), listed.len);
+    try std.testing.expectEqualStrings("command", listed[0].object.get("name").?.string);
+    try std.testing.expectEqualStrings("read_file", listed[1].object.get("name").?.string);
 }
 
 test "an unimplemented verb exits with the usage code rather than starting a server" {

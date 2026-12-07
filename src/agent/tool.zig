@@ -18,12 +18,20 @@ pub const Outcome = struct {
     output: []const u8,
 };
 
+/// A refused outcome carrying a formatted sentence, so a tool's refusal is something the model can act on.
+pub fn fail(allocator: std.mem.Allocator, comptime format: []const u8, args: anytype) Outcome {
+    const text = std.fmt.allocPrint(allocator, format, args) catch return .{ .ok = false, .output = "the tool ran out of memory" };
+    return .{ .ok = false, .output = text };
+}
+
 pub const Context = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     call: Call,
     /// The session's working directory: what a tool that runs somewhere starts from.
     cwd: []const u8 = "",
+    /// The chat this call belongs to, for a tool whose subject is the session rather than the disk.
+    session_id: []const u8 = "",
 };
 
 pub const Tool = struct {

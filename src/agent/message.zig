@@ -1,6 +1,7 @@
 const std = @import("std");
 
-pub const Role = enum { system, user, assistant, tool };
+/// `error` is the chat's own record of a run that could not reach the model: kept, shown, never sent.
+pub const Role = enum { system, user, assistant, tool, @"error" };
 
 pub const ToolCall = struct {
     id: []const u8 = "",
@@ -14,6 +15,10 @@ pub const Message = struct {
     tool_calls: []const ToolCall = &.{},
     tool_call_id: []const u8 = "",
     at_ms: i64 = 0,
+    /// What the model said to itself before answering, when the vendor returns it: shown, never sent back.
+    reasoning: []const u8 = "",
+    /// Those same thinking blocks verbatim: Anthropic requires its signed ones on the next turn with tool use.
+    reasoning_raw: []const u8 = "",
 
     pub fn isAssistantToolCall(self: Message) bool {
         return self.role == .assistant and self.tool_calls.len > 0;
@@ -36,6 +41,8 @@ pub fn dupe(allocator: std.mem.Allocator, message: Message) !Message {
         .tool_calls = calls,
         .tool_call_id = try allocator.dupe(u8, message.tool_call_id),
         .at_ms = message.at_ms,
+        .reasoning = try allocator.dupe(u8, message.reasoning),
+        .reasoning_raw = try allocator.dupe(u8, message.reasoning_raw),
     };
 }
 
