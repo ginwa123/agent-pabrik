@@ -30,11 +30,21 @@ pub fn closeJob(job: Job) void {
     jobs.close(job);
 }
 
+/// The platform's answer to "claim fd 0 before a spawn": a /dev/null handle, and nothing at all on Windows.
+const standard_input = if (builtin.os.tag == .windows) struct {
+    pub fn occupy() ?std.Io.File {
+        return null;
+    }
+} else struct {
+    pub fn occupy() ?std.Io.File {
+        const fd = std.posix.openat(std.posix.AT.FDCWD, "/dev/null", .{ .ACCMODE = .RDONLY }, 0) catch return null;
+        return .{ .handle = fd, .flags = .{ .nonblocking = false } };
+    }
+};
+
 /// spawn dup2s a stdin pipe onto fd 0, and a no-op dup2 keeps CLOEXEC: an open /dev/null claims that fd first.
 pub fn occupyStandardInput() ?std.Io.File {
-    if (builtin.os.tag == .windows) return null;
-    const fd = std.posix.openat(std.posix.AT.FDCWD, "/dev/null", .{ .ACCMODE = .RDONLY }, 0) catch return null;
-    return .{ .handle = fd, .flags = .{ .nonblocking = false } };
+    return standard_input.occupy();
 }
 
 test "the tree-kill handle is created and closed, and its calls exist on every target" {

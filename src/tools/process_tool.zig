@@ -128,7 +128,7 @@ fn writeJob(writer: *std.Io.Writer, info: jobs_mod.Info) !void {
 const testing = std.testing;
 
 test "the process tool lists a job, reads its log tail, and stops it" {
-    if (@import("builtin").os.tag == .windows) return testing.SkipZigTest;
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();

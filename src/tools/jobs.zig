@@ -203,10 +203,10 @@ fn killJob(job: *Job) void {
     if (builtin.os.tag == .windows) {
         // Terminating the job object ends the tree; the reaper's wait then collects the child.
         child_io.terminateJob(job.handle);
-        return;
+    } else {
+        // The reaper is inside wait(); killing the group by pid is the only way in, and it needs no lock.
+        if (job.pid != 0) _ = std.posix.kill(-@as(i32, @intCast(job.pid)), .KILL) catch {};
     }
-    // The reaper is inside wait(); killing the group by pid is the only way in, and it needs no lock.
-    if (job.pid != 0) _ = std.posix.kill(-@as(i32, @intCast(job.pid)), .KILL) catch {};
 }
 
 fn shellArgv(buffer: *[3][]const u8, command: []const u8) []const []const u8 {
