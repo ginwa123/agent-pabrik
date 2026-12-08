@@ -202,6 +202,14 @@ this repo stays small because every tool earns its description.
 - `mcp_servers` is startup config: `PATCH /api/config` stores it, writes it back, and answers
   `"restart_required": true`. The running pool is not re-dialled — reconnecting under live runs would need a lock
   around every catalog lookup for a feature nobody asked to be instant.
+- **A comptime `if` with an early return does not prune what follows.** `if (builtin.os.tag == .windows) return null;`
+  still leaves the rest of the function compiled on Windows, so a `std.posix.*` call after it fails there. Select the
+  implementation by type (`const impl = if (windows) struct {…} else struct {…}`) or put the posix branch in an
+  `else` — that is how `child.zig` and `jobs.zig` do it, and how `command.zig` always did. A test that skips says
+  `return error.SkipZigTest`, never `testing.SkipZigTest`: Windows compiles every test body.
+- **A test that runs a shell command must spell it per platform.** `echo $VAR` prints the literal under `cmd.exe /C`
+  (Git's `usr/bin` is on the runner's PATH, so `cat` and `seq` work and hide the difference). Use `%VAR%` on
+  Windows; otherwise the test passes locally and fails only in CI.
 - Windows also needs `curl` **and** `openssl` in vcpkg (`C:/vcpkg/installed/x64-windows`): kabelweb's server
   half references `SSL_*` from its HTTP/2 TLS module, and its probe only takes the system path when both headers
   are present — otherwise the link dies on 12 undefined `SSL_*` symbols. `.github/workflows/ci.yml` installs both
