@@ -589,8 +589,14 @@ test "a call's own environment variables reach the shell" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
 
+    // Each shell expands a variable its own way: `$NAME` under sh, `%NAME%` under cmd.exe.
+    const command_text = if (builtin.os.tag == .windows)
+        "echo value-is-%PABRIK_TEST_VAR%"
+    else
+        "echo value-is-$PABRIK_TEST_VAR";
+
     const report = try runner.run(arena.allocator(), .{
-        .command = "echo value-is-$PABRIK_TEST_VAR",
+        .command = command_text,
         .env = &.{.{ .name = "PABRIK_TEST_VAR", .value = "forty-two" }},
     });
 
