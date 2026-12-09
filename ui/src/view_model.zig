@@ -146,6 +146,8 @@ pub const Settings = struct {
     base_url_len: usize = 0,
     api_key: [256:0]u8 = [_:0]u8{0} ** 256,
     api_key_len: usize = 0,
+    /// Set while the person is replacing a key: a read must not put the stored one back under the caret.
+    key_replacing: bool = false,
     /// What was typed for each model here, so a read landing mid-typing cannot make the key look lost.
     key_drafts: [8]KeyDraft = [_]KeyDraft{.{}} ** 8,
     key_draft_count: usize = 0,
@@ -1001,6 +1003,8 @@ pub const ViewModel = struct {
         const from_json = self.settings.save_from_json;
         self.settings.save_from_json = false;
         self.settings.saving = false;
+        // The replacement is over: the answer's own document is what the key box shows from here.
+        self.settings.key_replacing = false;
         const superseded = self.settings.auto_due_ms != null;
         self.settings.dirty = superseded;
         self.readSettings(body, .{
@@ -1257,6 +1261,8 @@ pub const ViewModel = struct {
     /// `Ganti key` empties the draft and puts the caret in it; the key already stored stays until a save names another.
     pub fn gantiKey(self: *ViewModel) void {
         self.settings.api_key_len = 0;
+        // A replacement starts now: a read landing mid-typing must leave this box alone, and an empty one keeps the stored key.
+        self.settings.key_replacing = true;
         glinlandui.frame.setFocus(settings_fields[2].id);
     }
 
@@ -1317,7 +1323,29 @@ pub const ViewModel = struct {
     /// A model chip inside the pane fills the field, and the fill is the change.
     pub fn fillModel(self: *ViewModel, name: []const u8) void {
         self.settings.model_len = putInto(self.settings.model[0..], name);
+        // A key belongs to its agent, not to the box: the switch shows the key that agent really has.
+        self.fillKeyFor(name);
         self.markEdited(true);
+    }
+
+    /// The key box shows one agent's key: the draft this window typed for it, else the value the file holds.
+    fn fillKeyFor(self: *ViewModel, name: []const u8) void {
+        const typed = self.settings.draftedKey(name);
+        if (typed.len > 0) {
+            self.settings.api_key_len = putInto(self.settings.api_key[0..], typed);
+            return;
+        }
+        const stored = self.storedKeyNamed(name);
+        self.settings.api_key_len = putInto(self.settings.api_key[0..], stored);
+    }
+
+    /// The key the backend's document carries for one agent, or an empty slice when it names none.
+    fn storedKeyNamed(self: *const ViewModel, name: []const u8) []const u8 {
+        if (name.len == 0 or self.settings_models != .object) return "";
+        const entry = self.settings_models.object.get(name) orelse return "";
+        if (entry != .object) return "";
+        const key = entry.object.get("api_key") orelse return "";
+        return if (key == .string) key.string else "";
     }
 
     /// The same, by index into the list the pane is showing.
@@ -1387,10 +1415,19 @@ pub const ViewModel = struct {
     fn commitSettings(self: *ViewModel) void {
         if (self.work != null) return;
         if (self.settings.mode == .json) return self.commitJson();
+        // Nothing is written before the backend's own document is in hand: a save built from an unread list erases agents.
+        if (self.settings_models == .null) {
+            self.settings.auto_due_ms = wallMs(self.io) + 200;
+            return;
+        }
         const model = std.mem.trim(u8, self.settings.modelText(), " \t");
         if (model.len == 0) return self.saySettings(.err, "a model name is required", .{});
         if (self.stepsOrNull() == null) return self.saySettings(.err, "max steps is a whole number from 1 to 64", .{});
         if (!self.endpointOk()) return self.saySettings(.err, "the endpoint must start with http:// or https://", .{});
+        // A vendor agent with no key cannot run, so the form refuses here instead of saving a run that will fail.
+        if (self.settings.provider != .scripted and std.mem.trim(u8, self.settings.keyText(), " \t").len == 0 and !self.settings.keyExists()) {
+            return self.saySettings(.err, "this provider needs an api key: fill the key field", .{});
+        }
         // Both faces save the same thing: the form's entry laid over the backend's document, so nothing is lost between them.
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
@@ -1601,6 +1638,8 @@ pub const ViewModel = struct {
             .base_url => self.settings.base_url_len = putInto(self.settings.base_url[0..], text),
             .api_key => {
                 self.settings.api_key_len = putInto(self.settings.api_key[0..], text);
+                // Typing a key is the replacement `Ganti key` promised: reads may fill this box again once it lands.
+                self.settings.key_replacing = false;
                 self.settings.rememberKey();
             },
             .max_steps => self.settings.max_steps_len = putInto(self.settings.max_steps[0..], text),
@@ -1658,8 +1697,8 @@ pub const ViewModel = struct {
         self.settings.loading = false;
         self.settings.steps_backend = if (current) |entry| entry.max_steps else 0;
         self.settings.timeout_sec = if (current) |entry| (if (entry.shell_timeout_sec > 0) @intCast(entry.shell_timeout_sec) else 30) else 30;
-        // No backend sends a key back, so the box shows what this window typed for the model — before the document is written from it.
-        self.settings.api_key_len = putInto(self.settings.api_key[0..], self.settings.draftedKey(self.settings.modelText()));
+        // The box shows the key the file holds for this agent, so Form and JSON say one thing; a draft typed here wins.
+        if (!opts.keep_form and !self.settings.key_replacing) self.fillKeyFor(self.settings.modelText());
         self.settings.model_count = @min(entries.len, self.settings.models.len);
         for (entries[0..self.settings.model_count], 0..) |entry, index| {
             self.settings.models[index].name_len = putInto(self.settings.models[index].name[0..], entry.name);

@@ -981,6 +981,9 @@ test "settings shows what the backend uses, and an edit saves itself after the p
     try booted.driver.click("app.settings.rail.1");
     booted.driver.frame();
     try clickField(&booted, "settings.api_key");
+    // The box shows the stored key, so replacing it starts with the button that clears it — the flow a person takes.
+    booted.app.vm.gantiKey();
+    booted.driver.frame();
     try booted.driver.typeText("sk-test");
     try std.testing.expectEqual(@as(usize, 0), stub.patches);
     try std.testing.expectEqual(ui.view_model.SaveState.pending, booted.app.vm.settings.saveState());
@@ -1233,6 +1236,9 @@ test "a key typed into the form survives the save that it causes" {
 
     // Half a key, then the pause that saves it.
     try clickField(&booted, "settings.api_key");
+    // The box shows the stored key, so replacing it starts with the button that clears it — the flow a person takes.
+    booted.app.vm.gantiKey();
+    booted.driver.frame();
     try booted.driver.typeText("sk-te");
     booted.app.vm.settings.auto_due_ms = wallNow();
     try settleAutosave(booted.app, &booted.driver);
@@ -1290,6 +1296,9 @@ test "a key stays stored in the backend and is never echoed when the settings ar
     try booted.driver.click("app.settings");
     try settle(booted.app, &booted.driver);
     try clickField(&booted, "settings.api_key");
+    // The box shows the stored key, so replacing it starts with the button that clears it — the flow a person takes.
+    booted.app.vm.gantiKey();
+    booted.driver.frame();
     try booted.driver.typeText("sk-live");
     try std.testing.expectEqualStrings("sk-live", booted.app.vm.settings.keyText());
     booted.app.vm.settings.debounce_ms = 0;
@@ -1323,6 +1332,9 @@ test "a settings read that lands while a key is being typed does not eat it" {
     try booted.driver.click("app.settings");
     try settle(booted.app, &booted.driver);
     try clickField(&booted, "settings.api_key");
+    // The box shows the stored key, so replacing it starts with the button that clears it — the flow a person takes.
+    booted.app.vm.gantiKey();
+    booted.driver.frame();
     try booted.driver.typeText("sk-li");
     try booted.driver.click("app.settings");
     try settle(booted.app, &booted.driver);
@@ -1347,6 +1359,9 @@ test "the JSON face shows exactly what the form holds, key included" {
     try booted.driver.click("app.settings");
     try settle(booted.app, &booted.driver);
     try clickField(&booted, "settings.api_key");
+    // The box shows the stored key, so replacing it starts with the button that clears it — the flow a person takes.
+    booted.app.vm.gantiKey();
+    booted.driver.frame();
     try booted.driver.typeText("sk-live");
     try std.testing.expectEqualStrings("sk-live", booted.app.vm.settings.keyText());
 
@@ -1386,6 +1401,9 @@ test "a config edit, a new chat, a picker pick and a send are the requests the a
     try booted.driver.click("app.settings");
     try settle(booted.app, &booted.driver);
     try clickField(&booted, "settings.api_key");
+    // The box shows the stored key, so replacing it starts with the button that clears it — the flow a person takes.
+    booted.app.vm.gantiKey();
+    booted.driver.frame();
     try booted.driver.typeText("sk-live");
     booted.app.vm.settings.debounce_ms = 0;
     booted.app.vm.settings.auto_due_ms = wallNow();
@@ -1431,6 +1449,9 @@ test "a key typed into the form reaches a document whose default model names no 
     try std.testing.expectEqualStrings("https://api.openai.com/v1", booted.app.vm.settings.baseText());
 
     try clickField(&booted, "settings.api_key");
+    // The box shows the stored key, so replacing it starts with the button that clears it — the flow a person takes.
+    booted.app.vm.gantiKey();
+    booted.driver.frame();
     try booted.driver.typeText("sk-live");
     try std.testing.expectEqualStrings("sk-live", booted.app.vm.settings.keyText());
     // The pause is what sends it; a test drives that pause instead of waiting it out.
@@ -1630,11 +1651,11 @@ test "the pane says a key is stored, tests the connection, and adds an agent" {
     try booted.driver.click("app.settings");
     try settle(booted.app, &booted.driver);
 
-    // The backend reports that this agent has a key stored; the pane says so and never shows it.
+    // The backend reports that this agent has a key stored, and the card shows it: the two faces agree on the value.
     try std.testing.expect(booted.app.vm.settings.keyExists());
     try booted.driver.click("app.settings.rail.1");
     booted.driver.frame();
-    try std.testing.expectEqualStrings("", booted.app.vm.settings.keyText());
+    try std.testing.expectEqualStrings("sk-stored", booted.app.vm.settings.keyText());
 
     // Uji koneksi is a real call: one POST through the agent, and the answer is what the line repeats.
     try booted.driver.click("app.settings.test");
@@ -1651,6 +1672,31 @@ test "the pane says a key is stored, tests the connection, and adds an agent" {
     try settleAutosave(booted.app, &booted.driver);
     try std.testing.expect(stub.patches >= 1);
     try std.testing.expect(std.mem.indexOf(u8, stub.patch_body[0..stub.patch_len], "\"agent-2\"") != null);
+}
+
+test "an agent that dials a vendor without a key is refused, and the notice says why" {
+    var stub = Stub{};
+    var booted = try boot(&stub);
+    defer booted.driver.deinit();
+    defer booted.app.deinit();
+    try settle(booted.app, &booted.driver);
+
+    try booted.driver.click("app.settings");
+    try settle(booted.app, &booted.driver);
+    try booted.driver.click("app.settings.rail.1");
+    booted.driver.frame();
+
+    // `gpt-5` is a vendor agent with no key: the box is empty and the save is refused rather than sent.
+    booted.app.vm.settings.debounce_ms = 0;
+    booted.app.vm.pickModel(1);
+    booted.driver.frame();
+    try std.testing.expectEqualStrings("gpt-5", booted.app.vm.settings.modelText());
+    try std.testing.expectEqualStrings("", booted.app.vm.settings.keyText());
+
+    booted.app.vm.settings.auto_due_ms = wallNow();
+    try settleAutosave(booted.app, &booted.driver);
+    try std.testing.expectEqual(@as(usize, 0), stub.patches);
+    try std.testing.expect(std.mem.indexOf(u8, booted.app.vm.settings.noticeText(), "api key") != null);
 }
 
 test "a run in flight can be stopped from the composer, and the backend hears it" {

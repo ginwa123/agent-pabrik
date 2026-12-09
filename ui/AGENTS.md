@@ -148,9 +148,13 @@ ui/src/e2e_test.zig      the acceptance path, headless, through the glinlandui D
 - **A settings change that names a model edits that entry and nothing else.** The form always sends the name, so
   `App.apply` must not move the global endpoint, key or ceiling on a form save — otherwise the key typed for one
   model is handed to the next vendor's run.
-- **A read must never wipe the key box.** The Koneksi field is a *replacement* field: it shows what this window
-  typed, never the stored secret, so `Settings.key_drafts` keeps that per model and `readSettings` fills the box
-  from it — otherwise a read that lands mid-typing (or the one that follows a chat switch) makes the key look lost.
+- **The key field shows the key, and a vendor agent may not be saved without one.** The Koneksi box is no longer a
+  replacement-only field: `readSettings` fills it from the agent's own entry (`fillKeyFor`, draft first), so Form and
+  JSON show one value and a restart cannot look like the key vanished. `Ganti key` clears it and sets
+  `Settings.key_replacing`, which stops a read from putting the stored key back under the caret; typing clears that
+  flag, and so does a landed save. `commitSettings` refuses a save when the provider is not `scripted`, the box is
+  empty and the agent holds no key — and it refuses to save at all before the first read (`settings_models == .null`),
+  because a document built from an unread list would replace `agents` with one entry.
 - **The two settings faces are one document.** `rebuildDocument` and `writeDocument` lay the form's own entry over
   the backend's document (`wire.documentWithForm`), key included, so Form ↔ JSON never show different values. The
   JSON face is the config file, so it *does* carry `api_key` — from the form when the person typed one, otherwise
