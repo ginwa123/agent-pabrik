@@ -101,7 +101,8 @@ ui/src/e2e_test.zig      the acceptance path, headless, through the glinlandui D
   `const item = slice[i]` both copy, the copy dies before the frame paints, and every glyph becomes a box
   (the settings Tools card shipped that way once: ten rows of `▯▯▯▯▯▯▯` because `tool.name` pointed into the
   loop's own stack slot). Iterate by pointer (`|*item|`, `&slice[i]`) whenever a label, id or tooltip points
-  into the item, and let the E2E assert the row's real words with `driver.expectText`.
+  into the item, and let the E2E assert the row's real words with `driver.expectText`. To convict it, print
+  `name.ptr` inside the row closure: one identical address for every row *is* the bug, and the fix moves it.
 - **The stream and the backlog must render a turn identically.** `pushEventLine` (one live message) and
   `appendMessage` (the GET backlog) both emit the agent's text first, then one entry per tool call; both go
   through `pushCall`/`pushReport`/`tool_view`, and if they drift the transcript rewrites itself when a chat is reopened.

@@ -36,7 +36,9 @@ more; its own rules live in [`ui/AGENTS.md`](ui/AGENTS.md).
 8. **A window change ships with an E2E test — the glinlandui devtool is the Playwright of this repo.** Drive the
    real nodes in `ui/src/e2e_test.zig` (`glinlandui.testing.Driver`: `click`, `typeText`, `key`, `hasText`) instead
    of trusting a unit test's opinion; `agent-pabrik-ui --dev --do=click:app.settings --do=type:settings.api_key:sk-x --text`
-   runs the same tree headlessly against a live backend when the bug has to be seen to be believed.
+   runs the same tree headlessly against a live backend when the bug has to be seen to be believed. Assert the
+   **words** the person reads (`driver.expectText("command")`), not only that a node id exists: `assert(exists("app.settings.tool.0"))`
+   stayed green for ten rows of `▯▯▯▯▯▯▯`, because a node can be there with its text painted as boxes.
 
 ## Layout
 
@@ -219,3 +221,11 @@ this repo stays small because every tool earns its description.
   half references `SSL_*` from its HTTP/2 TLS module, and its probe only takes the system path when both headers
   are present — otherwise the link dies on 12 undefined `SSL_*` symbols. `.github/workflows/ci.yml` installs both
   before building.
+- **A label's bytes must live in the model, not in a copy — the Tools card shipped ten rows of `▯▯▯▯▯▯▯`.** `const row =
+  vm.settings.toolsView()[i]` copies the struct onto the stack, `row.name[0..len]` is a slice into that dead copy,
+  and a widget keeps only the pointer, so the frame painted after the closure returned and every row read the same
+  reused slot (a temporary print showed one identical `ptr` for all ten). The fix is a pointer, never a bigger
+  buffer or a `dupe`: `&vm.settings.toolsView()[i]`, `for (slice) |*item|`. The same bug hides in `const s = vm.settings;`
+  followed by `s.text()`, and in a click handler slicing `view[i].name` out of its own copy. It is a *rendering*
+  fault, so `ui/AGENTS.md` carries the wording and an E2E that asserts `driver.expectText("command")` — proven to
+  fail on the copy and pass on the pointer.
