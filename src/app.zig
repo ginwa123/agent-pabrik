@@ -13,6 +13,7 @@ const provider = @import("provider/provider.zig");
 const scripted = @import("provider/scripted.zig");
 const openai = @import("provider/openai.zig");
 const anthropic = @import("provider/anthropic.zig");
+const provider_routes = @import("provider/routes.zig");
 const command = @import("tools/command.zig");
 const catalog_mod = @import("agent/catalog.zig");
 const catalog_tools = @import("tools/catalog_tools.zig");
@@ -172,6 +173,8 @@ pub const App = struct {
     search_tool: catalog_tools.Search = undefined,
     view_tool: catalog_tools.View = undefined,
     call_tool: catalog_tools.Call = undefined,
+    /// Which (model, endpoint) pairs learned that tool results only travel on `/responses`, one memo per process.
+    routes: provider_routes.Routes = .{},
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, config: config_mod.Config) !*App {
         // The default model names a listed entry before anything reads it: a form or a chat must never name nothing.
@@ -291,6 +294,7 @@ pub const App = struct {
                     .model = settings.model,
                     .session_id = session_id,
                     .reasoning_effort = settings.reasoning_effort,
+                    .routes = &self.routes,
                 };
                 break :blk remote.asProvider();
             },

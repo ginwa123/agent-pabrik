@@ -12,6 +12,8 @@ pub const provider = @import("provider/provider.zig");
 pub const scripted = @import("provider/scripted.zig");
 pub const openai = @import("provider/openai.zig");
 pub const anthropic = @import("provider/anthropic.zig");
+pub const responses = @import("provider/responses.zig");
+pub const routes = @import("provider/routes.zig");
 pub const command = @import("tools/command.zig");
 pub const store = @import("session/store.zig");
 pub const sessions = @import("session/service.zig");
@@ -49,6 +51,8 @@ test {
     _ = @import("provider/scripted.zig");
     _ = @import("provider/openai.zig");
     _ = @import("provider/anthropic.zig");
+    _ = @import("provider/responses.zig");
+    _ = @import("provider/routes.zig");
     _ = @import("tools/command.zig");
     _ = @import("session/store.zig");
     _ = @import("session/service.zig");

@@ -3,6 +3,8 @@ const kc = @import("kabelweb").client;
 const message = @import("../agent/message.zig");
 const tool = @import("../agent/tool.zig");
 const provider = @import("provider.zig");
+const responses_mod = @import("responses.zig");
+const routes_mod = @import("routes.zig");
 
 /// Any OpenAI-compatible `/chat/completions` endpoint: OpenAI, a local llama.cpp, vLLM, Ollama's compat mode.
 pub const OpenAi = struct {
@@ -15,6 +17,10 @@ pub const OpenAi = struct {
     temperature: ?f32 = null,
     /// How hard a reasoning model thinks ("low", "medium", "high"): sent verbatim, and only when the entry names one.
     reasoning_effort: []const u8 = "",
+    /// Set once this turn had to leave `/chat/completions`: every later call goes to the `/responses` sibling.
+    responses_route: ?responses_mod.Responses = null,
+    /// Which (model, endpoint) pairs this process has learned need that route, so a new run skips the refusal.
+    routes: ?*routes_mod.Routes = null,
     /// The vendor's own answer to a refused call, kept so the chat can say it instead of "rejected".
     last_error: [512]u8 = [_]u8{0} ** 512,
     last_error_len: usize = 0,
@@ -25,12 +31,18 @@ pub const OpenAi = struct {
 
     fn detail(ptr: *anyopaque) []const u8 {
         const self: *OpenAi = @ptrCast(@alignCast(ptr));
+        // Whichever route answered last is the one whose words the person needs to read.
+        if (self.responses_route) |*route| {
+            if (route.last_error_len > 0) return route.detail();
+        }
         return self.last_error[0..self.last_error_len];
     }
 
     fn complete(ptr: *anyopaque, request: provider.Request) anyerror!provider.Response {
         const self: *OpenAi = @ptrCast(@alignCast(ptr));
         if (self.api_key.len == 0) return error.NoApiKey;
+        self.recallRoute(request.io);
+        if (self.responses_route) |*route| return route.complete(request);
 
         const body = try renderBody(request.allocator, self.*, request);
         const url = try std.fmt.allocPrint(request.allocator, "{s}/chat/completions", .{self.base_url});
@@ -41,7 +53,7 @@ pub const OpenAi = struct {
         count += 1;
         headers[count] = .{ .name = "Authorization", .value = authorization };
         count += 1;
-        if (self.session_id.len > 0 and isOpenCodeHost(self.base_url)) {
+        if (self.session_id.len > 0 and provider.isOpenCodeHost(self.base_url)) {
             headers[count] = .{ .name = "x-opencode-session", .value = self.session_id };
             count += 1;
         }
@@ -50,26 +62,49 @@ pub const OpenAi = struct {
         const response = kc.post(&client, url, body, headers[0..count], .{ .timeout_ms = self.timeout_ms }) catch return error.ModelUnreachable;
         defer response.deinit(request.allocator);
         if (response.status_code < 200 or response.status_code > 299) {
-            self.noteFailure(response.status_code, response.body);
-            return error.ModelRejected;
+            provider.noteFailure(&self.last_error, &self.last_error_len, response.status_code, response.body);
+            return self.continueOnResponses(request);
         }
         return parseResponse(request.allocator, response.body) catch error.ModelReplyUnreadable;
     }
 
-    fn noteFailure(self: *OpenAi, status: u16, body: []const u8) void {
-        var scratch: [4096]u8 = undefined;
-        const said = std.mem.trim(u8, provider.vendorMessage(body, &scratch), " \t\r\n");
-        // The status is always readable: the words are cut rather than the sentence losing its head.
-        const words = said[0..@min(said.len, self.last_error.len - 8)];
-        const written = std.fmt.bufPrint(&self.last_error, "{d}: {s}", .{ status, words }) catch "";
-        self.last_error_len = written.len;
+    // The chat route refused this call: try the endpoint's `/responses` sibling once, and remember the pair when it answers.
+    fn continueOnResponses(self: *OpenAi, request: provider.Request) anyerror!provider.Response {
+        self.responses_route = self.responsesConfig();
+        if (self.responses_route) |*route| {
+            const reply = route.complete(request) catch |err| {
+                if (route.last_status == 404 or route.last_status == 405) {
+                    // There is no such route here: the chat route's own refusal is the truth, and nothing is learned.
+                    self.responses_route = null;
+                    return error.ModelRejected;
+                }
+                if (route.last_error_len > 0) return error.ModelRejected;
+                return err;
+            };
+            if (self.routes) |routes| routes.learn(request.io, self.model, self.base_url);
+            return reply;
+        }
+        return error.ModelRejected;
+    }
+
+    fn responsesConfig(self: *OpenAi) responses_mod.Responses {
+        return .{
+            .base_url = self.base_url,
+            .api_key = self.api_key,
+            .model = self.model,
+            .session_id = self.session_id,
+            .timeout_ms = self.timeout_ms,
+            .reasoning_effort = self.reasoning_effort,
+        };
+    }
+
+    /// A pair an earlier turn already learned starts on `/responses`: the chat route would only refuse it again.
+    fn recallRoute(self: *OpenAi, io: std.Io) void {
+        if (self.responses_route != null) return;
+        const routes = self.routes orelse return;
+        if (routes.knows(io, self.model, self.base_url)) self.responses_route = self.responsesConfig();
     }
 };
-
-/// Their Go gateway refuses a request that carries no session, so the header goes to that host and no other.
-fn isOpenCodeHost(base_url: []const u8) bool {
-    return std.mem.indexOf(u8, base_url, "//opencode.ai/") != null;
-}
 
 /// The request body a `/chat/completions` endpoint expects, built from the transcript the agent keeps.
 pub fn renderBody(allocator: std.mem.Allocator, config: OpenAi, request: provider.Request) ![]u8 {
@@ -90,15 +125,17 @@ pub fn renderBody(allocator: std.mem.Allocator, config: OpenAi, request: provide
     var written: usize = 0;
     if (request.system_prompt.len > 0) {
         try writer.writeAll("{\"role\":\"system\",\"content\":");
-        try std.json.Stringify.value(request.system_prompt, .{}, writer);
+        try provider.writeJsonText(allocator, writer, request.system_prompt);
         try writer.writeAll("}");
         written += 1;
     }
     for (request.messages) |entry| {
         // A note about a failed run lives in the transcript for the person, never for the vendor.
         if (entry.role == .@"error") continue;
+        // A tool result that cannot name its call has no pair to complete, and half a pair is a rejected request.
+        if (entry.role == .tool and entry.tool_call_id.len == 0) continue;
         if (written > 0) try writer.writeAll(",");
-        try writeMessage(writer, entry);
+        try writeMessage(allocator, writer, entry);
         written += 1;
     }
     try writer.writeAll("]");
@@ -107,7 +144,7 @@ pub fn renderBody(allocator: std.mem.Allocator, config: OpenAi, request: provide
         try writer.writeAll(",\"tools\":[");
         for (request.tools, 0..) |entry, index| {
             if (index > 0) try writer.writeAll(",");
-            try writeTool(writer, entry);
+            try writeTool(allocator, writer, entry);
         }
         try writer.writeAll("]");
     }
@@ -115,26 +152,38 @@ pub fn renderBody(allocator: std.mem.Allocator, config: OpenAi, request: provide
     return out.toOwnedSlice();
 }
 
-fn writeMessage(writer: *std.Io.Writer, entry: message.Message) !void {
+fn writeMessage(allocator: std.mem.Allocator, writer: *std.Io.Writer, entry: message.Message) !void {
+    var calls: usize = 0;
+    for (entry.tool_calls) |call| {
+        if (call.id.len > 0) calls += 1;
+    }
     try writer.writeAll("{\"role\":");
-    try std.json.Stringify.value(@tagName(entry.role), .{}, writer);
-    if (entry.content.len > 0) {
+    try provider.writeJsonText(allocator, writer, @tagName(entry.role));
+    // A tool result is a string on the wire even when the tool said nothing: a missing `content` reads as malformed.
+    if (entry.content.len > 0 or entry.role == .tool or (entry.role == .assistant and calls == 0)) {
         try writer.writeAll(",\"content\":");
-        try std.json.Stringify.value(entry.content, .{}, writer);
+        try provider.writeJsonText(allocator, writer, entry.content);
     }
     if (entry.role == .tool) {
         try writer.writeAll(",\"tool_call_id\":");
-        try std.json.Stringify.value(entry.tool_call_id, .{}, writer);
-    } else if (entry.role == .assistant and entry.tool_calls.len > 0) {
+        try provider.writeJsonText(allocator, writer, entry.tool_call_id);
+        try writer.writeAll("}");
+        return;
+    }
+    if (calls > 0) {
         try writer.writeAll(",\"tool_calls\":[");
-        for (entry.tool_calls, 0..) |call, index| {
-            if (index > 0) try writer.writeAll(",");
+        var emitted: usize = 0;
+        for (entry.tool_calls) |call| {
+            // A call with no id can never meet its result, and one half of a pair is a rejected request.
+            if (call.id.len == 0) continue;
+            if (emitted > 0) try writer.writeAll(",");
+            emitted += 1;
             try writer.writeAll("{\"id\":");
-            try std.json.Stringify.value(call.id, .{}, writer);
+            try provider.writeJsonText(allocator, writer, call.id);
             try writer.writeAll(",\"type\":\"function\",\"function\":{\"name\":");
-            try std.json.Stringify.value(call.name, .{}, writer);
+            try provider.writeJsonText(allocator, writer, call.name);
             try writer.writeAll(",\"arguments\":");
-            try std.json.Stringify.value(call.arguments, .{}, writer);
+            try provider.writeJsonText(allocator, writer, call.arguments);
             try writer.writeAll("}}");
         }
         try writer.writeAll("]");
@@ -142,11 +191,11 @@ fn writeMessage(writer: *std.Io.Writer, entry: message.Message) !void {
     try writer.writeAll("}");
 }
 
-fn writeTool(writer: *std.Io.Writer, entry: tool.Definition) !void {
+fn writeTool(allocator: std.mem.Allocator, writer: *std.Io.Writer, entry: tool.Definition) !void {
     try writer.writeAll("{\"type\":\"function\",\"function\":{\"name\":");
-    try std.json.Stringify.value(entry.name, .{}, writer);
+    try provider.writeJsonText(allocator, writer, entry.name);
     try writer.writeAll(",\"description\":");
-    try std.json.Stringify.value(entry.description, .{}, writer);
+    try provider.writeJsonText(allocator, writer, entry.description);
     try writer.writeAll(",\"parameters\":");
     try writer.writeAll(entry.parameters);
     try writer.writeAll("}}");
@@ -385,4 +434,232 @@ test "a provider with no api key says so instead of calling an endpoint" {
     defer arena.deinit();
 
     try std.testing.expectError(error.NoApiKey, model.ask(.{ .allocator = arena.allocator(), .io = std.testing.io, .messages = &.{} }));
+}
+
+// A gateway stub: it refuses a tool result on `/chat/completions` and answers it on `/responses`, counting the routes.
+const Stub = struct {
+    io: std.Io,
+    server: std.Io.net.Server,
+    chat_hits: std.atomic.Value(usize) = .init(0),
+    responses_hits: std.atomic.Value(usize) = .init(0),
+    /// Set by `serveMissing`: this endpoint has no `/responses` route at all.
+    refuse_responses: bool = false,
+
+    const refusal = "{\"error\":{\"message\":\"Upstream request failed: [validation_error] Validation failed: input/2/output: must be string\",\"type\":\"server_error\"}}";
+    const answer = "{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"the tool said hi\"}]}]}";
+
+    fn start(io: std.Io) !Stub {
+        const address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+        return .{ .io = io, .server = try address.listen(io, .{}) };
+    }
+
+    fn serve(self: *Stub, wanted: usize) void {
+        var served: usize = 0;
+        while (served < wanted) : (served += 1) {
+            const stream = self.server.accept(self.io) catch return;
+            defer stream.close(self.io);
+            var request: [16 * 1024]u8 = undefined;
+            var used: usize = 0;
+            var read_buffer: [1024]u8 = undefined;
+            var reader = stream.reader(self.io, &read_buffer);
+            while (used < request.len) {
+                var slice: [1][]u8 = .{request[used..]};
+                const got = reader.interface.readVec(&slice) catch break;
+                if (got == 0) break;
+                used += got;
+                if (std.mem.indexOf(u8, request[0..used], "\r\n\r\n")) |end| {
+                    const head = request[0 .. end + 4];
+                    const body_len = contentLength(head);
+                    while (used < head.len + body_len and used < request.len) {
+                        var more: [1][]u8 = .{request[used..]};
+                        const extra = reader.interface.readVec(&more) catch break;
+                        if (extra == 0) break;
+                        used += extra;
+                    }
+                    break;
+                }
+            }
+            const head = request[0..used];
+            const chat = std.mem.indexOf(u8, head, "/chat/completions") != null;
+            if (chat) {
+                _ = self.chat_hits.fetchAdd(1, .monotonic);
+            } else {
+                _ = self.responses_hits.fetchAdd(1, .monotonic);
+            }
+            const body = if (chat) refusal else if (self.refuse_responses) "" else answer;
+            const status = if (chat) "400 Bad Request" else if (self.refuse_responses) "404 Not Found" else "200 OK";
+            var write_buffer: [1024]u8 = undefined;
+            var writer = stream.writer(self.io, &write_buffer);
+            var reply: [512]u8 = undefined;
+            const written = std.fmt.bufPrint(
+                &reply,
+                "HTTP/1.1 {s}\r\ncontent-type: application/json\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n{s}",
+                .{ status, body.len, body },
+            ) catch return;
+            writer.interface.writeAll(written) catch return;
+            writer.interface.flush() catch return;
+            stream.shutdown(self.io, .send) catch {};
+        }
+    }
+
+    /// The same stub with no `/responses` route: an endpoint of a vendor that never had one.
+    fn serveMissing(self: *Stub, wanted: usize) void {
+        self.refuse_responses = true;
+        self.serve(wanted);
+    }
+
+    fn contentLength(head: []const u8) usize {
+        var it = std.mem.splitSequence(u8, head, "\r\n");
+        while (it.next()) |line| {
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[0..colon], " "), "content-length")) continue;
+            return std.fmt.parseInt(usize, std.mem.trim(u8, line[colon + 1 ..], " "), 10) catch 0;
+        }
+        return 0;
+    }
+};
+
+/// The transcript that broke: a tool call and the result it answers with.
+const tool_turn = [_]message.Message{
+    .{ .role = .user, .content = "list the files" },
+    .{ .role = .assistant, .tool_calls = &.{.{ .id = "call_1", .name = "command", .arguments = "{\"command\":\"ls\"}" }} },
+    .{ .role = .tool, .content = "README.md", .tool_call_id = "call_1" },
+};
+
+test "a refused tool turn continues on the endpoint's responses route" {
+    var stub = try Stub.start(std.testing.io);
+    defer stub.server.deinit(std.testing.io);
+    const thread = try std.Thread.spawn(.{}, Stub.serve, .{ &stub, 2 });
+    defer thread.join();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const base_url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}", .{stub.server.socket.address.getPort()});
+    var routes = routes_mod.Routes{};
+    var remote = OpenAi{ .base_url = base_url, .api_key = "k", .model = "m", .routes = &routes };
+
+    const reply = try remote.asProvider().ask(.{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .messages = &tool_turn,
+    });
+
+    try std.testing.expectEqualStrings("the tool said hi", reply.text);
+    try std.testing.expectEqual(@as(usize, 1), stub.chat_hits.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 1), stub.responses_hits.load(.monotonic));
+    // The pair is remembered, so the next turn starts where this one landed.
+    try std.testing.expect(routes.knows(std.testing.io, "m", base_url));
+}
+
+test "a route an earlier turn learned is the one the next run starts on" {
+    var stub = try Stub.start(std.testing.io);
+    defer stub.server.deinit(std.testing.io);
+    const thread = try std.Thread.spawn(.{}, Stub.serve, .{ &stub, 1 });
+    defer thread.join();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const base_url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}", .{stub.server.socket.address.getPort()});
+    var routes = routes_mod.Routes{};
+    routes.learn(std.testing.io, "m", base_url);
+    var remote = OpenAi{ .base_url = base_url, .api_key = "k", .model = "m", .routes = &routes };
+
+    const reply = try remote.asProvider().ask(.{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .messages = &tool_turn,
+    });
+
+    try std.testing.expectEqualStrings("the tool said hi", reply.text);
+    try std.testing.expectEqual(@as(usize, 0), stub.chat_hits.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 1), stub.responses_hits.load(.monotonic));
+}
+
+test "an endpoint with no responses route keeps its chat refusal" {
+    var stub = try Stub.start(std.testing.io);
+    defer stub.server.deinit(std.testing.io);
+    const thread = try std.Thread.spawn(.{}, Stub.serveMissing, .{ &stub, 2 });
+    defer thread.join();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const base_url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}", .{stub.server.socket.address.getPort()});
+    var routes = routes_mod.Routes{};
+    var remote = OpenAi{ .base_url = base_url, .api_key = "k", .model = "m", .routes = &routes };
+    const model = remote.asProvider();
+
+    try std.testing.expectError(error.ModelRejected, model.ask(.{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .messages = &tool_turn,
+    }));
+
+    // The words are the chat route's own, and nothing was learned from an endpoint that has no sibling.
+    try std.testing.expect(std.mem.indexOf(u8, model.failure(), "input/2/output") != null);
+    try std.testing.expect(!routes.knows(std.testing.io, "m", base_url));
+}
+
+test "a tool result with no call id never reaches the chat wire" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const messages = [_]message.Message{
+        .{ .role = .user, .content = "go" },
+        .{ .role = .tool, .content = "orphan", .tool_call_id = "" },
+    };
+
+    const body = try renderBody(allocator, .{ .base_url = "http://x", .api_key = "k", .model = "m" }, .{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .messages = &messages,
+    });
+
+    try std.testing.expect(std.mem.indexOf(u8, body, "orphan") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "tool_call_id") == null);
+}
+
+test "a tool result that is not valid utf-8 still goes out as a string" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const messages = [_]message.Message{
+        .{ .role = .user, .content = "cat the binary" },
+        .{ .role = .tool, .content = "ELF \xff\xfe done", .tool_call_id = "call_1" },
+    };
+
+    const body = try renderBody(allocator, .{ .base_url = "http://x", .api_key = "k", .model = "m" }, .{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .system_prompt = "",
+        .messages = &messages,
+    });
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, allocator, body, .{ .allocate = .alloc_always });
+    const result = parsed.object.get("messages").?.array.items[1];
+
+    // `std.json.Stringify` would have emitted an array of numbers here; the vendor reads `content` as a string.
+    try std.testing.expectEqualStrings("ELF \u{FFFD}\u{FFFD} done", result.object.get("content").?.string);
+    // Even an empty tool result keeps its `content`, so no vendor reads it as a missing output.
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"content\":\"\"") == null);
+}
+
+test "an empty tool result still carries a content string" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const messages = [_]message.Message{
+        .{ .role = .user, .content = "go" },
+        .{ .role = .tool, .content = "", .tool_call_id = "call_1" },
+    };
+
+    const body = try renderBody(allocator, .{ .base_url = "http://x", .api_key = "k", .model = "m" }, .{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .system_prompt = "",
+        .messages = &messages,
+    });
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, allocator, body, .{ .allocate = .alloc_always });
+    const result = parsed.object.get("messages").?.array.items[1];
+
+    try std.testing.expectEqualStrings("", result.object.get("content").?.string);
+    try std.testing.expectEqualStrings("call_1", result.object.get("tool_call_id").?.string);
 }

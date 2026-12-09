@@ -64,6 +64,79 @@ pub fn vendorMessage(body: []const u8, scratch: []u8) []const u8 {
 
 pub const Failure = error{NoApiKey} || std.Io.Writer.Error || anyerror;
 
+/// The vendor's own sentence about a refused call, behind its status, in a buffer that outlives the reply.
+pub fn noteFailure(buffer: *[512]u8, length: *usize, status: u16, body: []const u8) void {
+    var scratch: [4096]u8 = undefined;
+    const said = std.mem.trim(u8, vendorMessage(body, &scratch), " \t\r\n");
+    // The status is always readable: the words are cut rather than the sentence losing its head.
+    const words = said[0..@min(said.len, buffer.len - 8)];
+    const written = std.fmt.bufPrint(buffer, "{d}: {s}", .{ status, words }) catch "";
+    length.* = written.len;
+}
+
+/// True for the opencode.ai gateway, whose routes ask for the conversation id in a header of its own.
+pub fn isOpenCodeHost(base_url: []const u8) bool {
+    return std.mem.indexOf(u8, base_url, "//opencode.ai/") != null;
+}
+
+// The text with every invalid sequence replaced by U+FFFD: `std.json.Stringify` would emit such a slice as numbers.
+pub fn sanitizeUtf8(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
+    if (std.unicode.utf8ValidateSlice(text)) return allocator.dupe(u8, text);
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    var index: usize = 0;
+    while (index < text.len) {
+        const width = std.unicode.utf8ByteSequenceLength(text[index]) catch 0;
+        if (width > 0 and index + width <= text.len) {
+            if (std.unicode.utf8Decode(text[index..][0..width])) |_| {
+                try out.writer.writeAll(text[index..][0..width]);
+                index += width;
+                continue;
+            } else |_| {}
+        }
+        try out.writer.writeAll("\u{FFFD}");
+        index += 1;
+    }
+    return out.toOwnedSlice();
+}
+
+/// One JSON string on the wire, with the bytes a vendor cannot read already replaced.
+pub fn writeJsonText(allocator: std.mem.Allocator, writer: *std.Io.Writer, text: []const u8) !void {
+    if (std.unicode.utf8ValidateSlice(text)) return std.json.Stringify.value(text, .{}, writer);
+    const clean = try sanitizeUtf8(allocator, text);
+    defer allocator.free(clean);
+    try std.json.Stringify.value(clean, .{}, writer);
+}
+
+test "a binary tool result keeps its text and marks the bytes no reader can take" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const poison = "ls\n\x7fELF\x02\x01 \xff\xfe done\n";
+
+    const clean = try sanitizeUtf8(allocator, poison);
+
+    try std.testing.expect(std.unicode.utf8ValidateSlice(clean));
+    try std.testing.expect(std.mem.indexOf(u8, clean, "\u{FFFD}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, clean, "ls\n") == 0);
+    try std.testing.expect(std.mem.endsWith(u8, clean, " done\n"));
+    // A string that is already valid is handed back untouched, so a plain transcript pays no replacement.
+    const same = try sanitizeUtf8(allocator, "héllo ✓");
+    try std.testing.expectEqualStrings("héllo ✓", same);
+}
+
+test "a json string of invalid bytes is a string, never an array of numbers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var out: std.Io.Writer.Allocating = .init(allocator);
+
+    try writeJsonText(allocator, &out.writer, "hi \xff\xfe");
+
+    const document = try std.json.parseFromSliceLeaky(std.json.Value, allocator, out.written(), .{ .allocate = .alloc_always });
+    try std.testing.expectEqualStrings("hi \u{FFFD}\u{FFFD}", document.string);
+}
+
 test "the default system prompt tells the model about the command tool" {
     try std.testing.expect(std.mem.indexOf(u8, system_prompt, "command") != null);
     try std.testing.expect(std.mem.indexOf(u8, system_prompt, "shell") != null);

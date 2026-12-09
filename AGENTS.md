@@ -62,7 +62,9 @@ src/tools/plan_tools.zig  get_plan / update_plan — the session's plan, on its 
 src/tools/memory_tools.zig  save_memory / load_memory — notes in the `memories` table, LIKE search + tags
 src/tools/catalog_tools.zig  search_tool / view_tool / call_tool — the three that browse a catalog
 src/tools/mcp_tool.zig    one MCP tool as a tool: mcp_<server>_<tool> forwards to its client
-src/provider/             provider.zig (interface), scripted.zig (offline demo), openai.zig (chat/completions), anthropic.zig (messages)
+src/provider/             provider.zig (interface + the wire helpers), scripted.zig (offline demo), openai.zig
+                          (chat/completions, and the one-turn fallback), responses.zig (/responses), routes.zig
+                          (the learned-route memo), anthropic.zig (messages)
 src/session/store.zig     SQLite: sessions + messages, the only place that speaks SQL
 src/session/service.zig   live sessions, append-and-persist, one run in flight per session
 src/mcp/server.zig        JSON-RPC 2.0 dispatcher (initialize, ping, tools/list, tools/call) — the server side
@@ -100,14 +102,14 @@ ui/src/e2e_test.zig       the acceptance path, headless
 ```sh
 zig build                        # the server (no window toolchain needed)
 zig build ui                     # the window, into zig-out/bin/agent-pabrik-ui
-zig build test --summary all     # everything: 191 server + 80 window tests, prints "N/N tests passed"
+zig build test --summary all     # everything: 211 server + 86 window tests, prints "N/N tests passed"
 zig build test:backend           # the server alone
 zig build test:ui                # the window alone, unit suite + headless E2E
-zig build zginlint:check         # prints "0 finding(s) in 57 file(s)"
+zig build zginlint:check         # prints "0 finding(s) in 59 file(s)"
 ```
 
-Thresholds to expect: **191 server tests, 80 window tests, 271 in `zig build test`**, and the lint count is the
-number of files both trees hold (`src` 41, `ui` 15, plus `build.zig`). If the count drops, something stopped being
+Thresholds to expect: **211 server tests, 86 window tests, 297 in `zig build test`**, and the lint count is the
+number of files both trees hold (`src` 43, `ui` 15, plus `build.zig`). If the count drops, something stopped being
 linted — that is a failure even when it says `0 finding(s)`.
 
 Plus, on macOS, prove the thing still works end to end:
@@ -239,3 +241,18 @@ this repo stays small because every tool earns its description.
   followed by `s.text()`, and in a click handler slicing `view[i].name` out of its own copy. It is a *rendering*
   fault, so `ui/AGENTS.md` carries the wording and an E2E that asserts `driver.expectText("command")` — proven to
   fail on the copy and pass on the pointer.
+- **A gateway can carry a turn on `/chat/completions` and refuse its tool result — the `/responses` sibling answers it.**
+  Proved live against `https://opencode.ai/inference/go/openai/v1` (`subq-savant-1.4-free`): replaying a session whose
+  13th input item is a `command` result 400s with `Upstream request failed: [validation_error] Validation failed:
+  input/13/output: must be string; … must match a schema in anyOf` for **any** non-empty tool content — `"ok"`,
+  a newline, 1000 `a`s — and 200s when every tool output is the empty string. So it is not the transcript that is
+  wrong, it is the route. `openai.zig` therefore keeps a one-turn fallback: a non-2xx chat reply re-runs the same turn
+  on `{base_url}/responses` with `responses.zig`'s body (`input` items, `function_call`, `function_call_output`), a
+  404/405 there means the endpoint has no such route and the chat refusal stays the answer, and a success is remembered
+  per `(model, base_url)` in `routes.zig` (32 entries, mutex-guarded) held on `App.routes`, so a later run starts on
+  the route that works. `detail` reports whichever route answered last.
+- **`std.json.Stringify` turns a `[]const u8` that is not valid UTF-8 into an ARRAY OF NUMBERS**, so a tool result
+  carrying a stray byte (`cat` of a binary, a capture cut mid-codepoint) reaches the wire as `"content":[127,69,…]`
+  and the vendor answers `must be string; must be array; must match a schema in anyOf`. Never stringify raw tool text:
+  `provider.writeJsonText` / `sanitizeUtf8` replace every invalid sequence with U+FFFD first, and a tool message always
+  writes `content` — an omitted field reads as a malformed result on a `/responses` route that maps it to `output`.
