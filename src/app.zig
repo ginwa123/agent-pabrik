@@ -794,9 +794,14 @@ pub const App = struct {
         try std.json.Stringify.value(entry.modelId(), .{}, writer);
         try writer.writeAll(",\"base_url\":");
         try std.json.Stringify.value(self.baseUrlFor(entry, kind), .{}, writer);
+        // The document is the file, so the key the file carries is shown beside the endpoint it belongs to.
+        if (entry.api_key.len > 0) {
+            try writer.writeAll(",\"api_key\":");
+            try std.json.Stringify.value(entry.api_key, .{}, writer);
+        }
         const limits = self.limitsFor(entry.name);
         try writer.print(",\"max_steps\":{d},\"shell_timeout_sec\":{d}", .{ limits.max_steps, limits.shell_timeout_sec });
-        // The window says "Key tersimpan" from this alone: the key itself never leaves the process.
+        // The card's dot, and the only key signal that is also true for one the environment supplies.
         try writer.print(",\"api_key_set\":{s}", .{if (self.resolve(entry.name).api_key.len > 0) "true" else "false"});
         try self.writeTools(writer, entry.name);
         try writeReasoningKnobs(writer, entry);
@@ -1179,7 +1184,7 @@ test "an endpoint that is not a URL is refused instead of installed" {
     try std.testing.expectEqualStrings("https://api.openai.com/v1", app.config.base_url);
 }
 
-test "the settings the window reads never carry the key itself" {
+test "the settings the window reads carry the key the file holds" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
@@ -1193,9 +1198,8 @@ test "the settings the window reads never carry the key itself" {
 
     const body = try app.settingsJson(allocator);
 
-    try std.testing.expect(std.mem.indexOf(u8, body, "sk-secret") == null);
-    // A flag says whether one is stored; there is no field that could carry the key itself.
-    try std.testing.expect(std.mem.indexOf(u8, body, "\"api_key\":") == null);
+    // The document is the file, and the file holds this key: a person editing the JSON face sees it.
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"api_key\":\"sk-secret\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "\"api_key_set\":true") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "/mcp") != null);
 }
@@ -1222,10 +1226,9 @@ test "a second change to the same model keeps the key the first one stored" {
     try std.testing.expectEqualStrings("https://example.invalid/v1", entry.base_url);
     try std.testing.expectEqual(@as(?usize, 4), entry.max_steps);
     try std.testing.expectEqualStrings("sk-typed", app.resolve("researcher").api_key);
-    // And the document never spells out the key the entry holds, only that it holds one.
+    // And the document spells out the key the entry holds, exactly as the file beside it does.
     const body = try app.settingsJson(allocator);
-    try std.testing.expect(std.mem.indexOf(u8, body, "sk-typed") == null);
-    try std.testing.expect(std.mem.indexOf(u8, body, "\"api_key\":") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"api_key\":\"sk-typed\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "\"api_key_set\":true") != null);
 }
 
@@ -1249,8 +1252,12 @@ test "a key saved for one model is not handed to the model beside it" {
 
     try std.testing.expectEqualStrings("sk-one", app.resolve("researcher").api_key);
     try std.testing.expectEqualStrings("", app.resolve("worker").api_key);
+    // The document carries the key under the agent that owns it, and the agent beside it stays without one.
     const body = try app.settingsJson(allocator);
-    try std.testing.expect(std.mem.indexOf(u8, body, "sk-one") == null);
+    const document = (try std.json.parseFromSliceLeaky(std.json.Value, allocator, body, .{ .allocate = .alloc_always })).object;
+    const agents = document.get("agents").?.object;
+    try std.testing.expectEqualStrings("sk-one", agents.get("researcher").?.object.get("api_key").?.string);
+    try std.testing.expect(agents.get("worker").?.object.get("api_key") == null);
 }
 
 test "each chat keeps its own model, and a switch only touches that chat" {
@@ -1375,9 +1382,9 @@ test "the settings document lists each model with its vendor, and never its key"
     const researcher = models.get("researcher").?.object;
     try std.testing.expectEqualStrings("openai", researcher.get("provider").?.string);
     try std.testing.expectEqualStrings("https://api.openai.com/v1", researcher.get("base_url").?.string);
-    // Whether a key is stored is a flag the pane reads; the key itself is never in the document.
+    // The key rides in the document with the entry that owns it, and the flag stays for the pane's dot.
+    try std.testing.expectEqualStrings("sk-openai", researcher.get("api_key").?.string);
     try std.testing.expect(researcher.get("api_key_set").?.bool);
-    try std.testing.expect(researcher.get("api_key") == null);
     try std.testing.expectEqualStrings("researcher", researcher.get("model").?.string);
     const worker = models.get("worker").?.object;
     try std.testing.expectEqualStrings("anthropic", worker.get("provider").?.string);
@@ -1386,9 +1393,8 @@ test "the settings document lists each model with its vendor, and never its key"
     try std.testing.expectEqualStrings("high", researcher.get("reasoning_effort").?.string);
     try std.testing.expectEqualStrings("on", worker.get("thinking").?.string);
     try std.testing.expectEqual(@as(i64, 8192), worker.get("thinking_budget").?.integer);
-    // The key itself never leaves the process.
-    try std.testing.expect(std.mem.indexOf(u8, body, "sk-ant") == null);
-    try std.testing.expect(std.mem.indexOf(u8, body, "sk-openai") == null);
+    // Each entry carries its own key, so one agent's secret is never shown under the other's name.
+    try std.testing.expectEqualStrings("sk-ant", worker.get("api_key").?.string);
 
     // A config that lists nothing still shows the model a chat would get.
     const bare = try App.init(allocator, std.testing.io, .{ .data_dir = dir, .model = "solo" });

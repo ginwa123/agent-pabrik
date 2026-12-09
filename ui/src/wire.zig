@@ -76,7 +76,9 @@ pub const ModelEntry = struct {
     reasoning_effort: []const u8 = "",
     thinking: []const u8 = "",
     thinking_budget: u32 = 0,
-    /// Whether this agent has a key stored: a boolean only, so the pane can say so without ever holding the key.
+    /// The key this agent's entry carries: the document is the file, so the same value the file holds is shown.
+    api_key: []const u8 = "",
+    /// Whether this agent has a key at all (it also counts one the environment supplies), for the card's dot.
     api_key_set: bool = false,
     /// The tools this agent may use; `tools_set` false means it named none, which is every built-in.
     tools: []const []const u8 = &.{},
@@ -118,6 +120,7 @@ pub fn modelEntries(arena: std.mem.Allocator, models: std.json.Value) ![]ModelEn
             .reasoning_effort = fieldText(detail, "reasoning_effort"),
             .thinking = fieldText(detail, "thinking"),
             .thinking_budget = fieldBudget(detail, "thinking_budget"),
+            .api_key = fieldText(detail, "api_key"),
             .api_key_set = fieldFlag(detail, "api_key_set"),
             .tools = fieldNames(arena, detail, "tools"),
             .tools_set = detail.get("tools") != null,
@@ -306,24 +309,50 @@ pub const FormModel = struct {
     max_steps: usize = 0,
     shell_timeout_sec: u32 = 0,
     api_key: []const u8 = "",
+    /// The key the backend already holds for the entry the form shows, so the document keeps the file's value.
+    stored_api_key: []const u8 = "",
     /// The reasoning knobs: an empty one (or a zero budget) means the entry names none and the key is left out.
     reasoning_effort: []const u8 = "",
     thinking: []const u8 = "",
     thinking_budget: u32 = 0,
 };
 
+/// The agents map exactly as the config file spells it: the pane's own key flag is a view signal, not config.
+fn withoutViewFlags(arena: std.mem.Allocator, models: std.json.Value) !std.json.Value {
+    if (models != .object) return models;
+    var agents: std.json.ObjectMap = .empty;
+    var entries = models.object.iterator();
+    while (entries.next()) |item| {
+        switch (item.value_ptr.*) {
+            .object => |fields| {
+                var kept: std.json.ObjectMap = .empty;
+                var iterator = fields.iterator();
+                while (iterator.next()) |field| {
+                    if (std.mem.eql(u8, field.key_ptr.*, "api_key_set")) continue;
+                    try kept.put(arena, field.key_ptr.*, field.value_ptr.*);
+                }
+                try agents.put(arena, item.key_ptr.*, .{ .object = kept });
+            },
+            else => try agents.put(arena, item.key_ptr.*, item.value_ptr.*),
+        }
+    }
+    return .{ .object = agents };
+}
+
 /// The backend's document with the entry the form edits replaced by the form's own values, so both faces say one thing.
 pub fn documentWithForm(arena: std.mem.Allocator, default_model: []const u8, models: std.json.Value, servers: std.json.Value, form: FormModel, pretty: bool) ![]const u8 {
-    if (form.name.len == 0) return settingsDocument(arena, default_model, models, servers, pretty);
+    // The document is config, never a view: the flag the card's dot reads has no place in it.
+    const clean = try withoutViewFlags(arena, models);
+    if (form.name.len == 0) return settingsDocument(arena, default_model, clean, servers, pretty);
     var map: std.json.ObjectMap = .empty;
-    if (models == .object) {
-        var iterator = models.object.iterator();
+    if (clean == .object) {
+        var iterator = clean.object.iterator();
         while (iterator.next()) |item| try map.put(arena, item.key_ptr.*, item.value_ptr.*);
     }
     // Keep every field the form has no input for, then let the form own every field it does edit.
     var entry: std.json.ObjectMap = .empty;
-    if (models == .object) {
-        if (models.object.get(form.name)) |old| {
+    if (clean == .object) {
+        if (clean.object.get(form.name)) |old| {
             if (old == .object) {
                 var fields = old.object.iterator();
                 while (fields.next()) |field| {
@@ -339,8 +368,12 @@ pub fn documentWithForm(arena: std.mem.Allocator, default_model: []const u8, mod
     try entry.put(arena, "base_url", .{ .string = form.base_url });
     if (form.max_steps > 0) try entry.put(arena, "max_steps", .{ .integer = @intCast(form.max_steps) });
     if (form.shell_timeout_sec > 0) try entry.put(arena, "shell_timeout_sec", .{ .integer = form.shell_timeout_sec });
-    // The one field no backend ever sends back: it is here only because this window typed it.
-    if (form.api_key.len > 0) try entry.put(arena, "api_key", .{ .string = form.api_key });
+    // What this window typed wins; otherwise the document shows the key the backend already holds for the entry.
+    if (form.api_key.len > 0) {
+        try entry.put(arena, "api_key", .{ .string = form.api_key });
+    } else if (form.stored_api_key.len > 0) {
+        try entry.put(arena, "api_key", .{ .string = form.stored_api_key });
+    }
     // Every tool enabled is the default, so the document says nothing at all in that case.
     if (form.tools_set) {
         var picked = std.json.Array.init(arena);
@@ -483,6 +516,28 @@ test "the document a form holds is written with the form's own values, key inclu
     try std.testing.expect(std.mem.indexOf(u8, body, "\"max_steps\":4") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "\"api_key\":\"sk-live\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "claude-sonnet-4-5") != null);
+}
+
+test "the document carries the key the backend holds, and never the flag the pane reads" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const models = try parse(std.json.Value, allocator, "{\"researcher\":{\"provider\":\"openai\",\"base_url\":\"https://api.openai.com/v1\",\"api_key\":\"sk-kept\",\"api_key_set\":true}," ++
+        "\"worker\":{\"provider\":\"anthropic\",\"base_url\":\"https://api.anthropic.com/v1\",\"api_key\":\"sk-other\",\"api_key_set\":true}}");
+
+    // The form typed nothing, so the entry shows the key the backend already holds — the file's own value.
+    const body = try documentWithForm(allocator, "researcher", models, .{ .null = {} }, .{
+        .name = "researcher",
+        .provider = "openai",
+        .base_url = "https://api.openai.com/v1",
+        .stored_api_key = "sk-kept",
+    }, false);
+
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"api_key\":\"sk-kept\"") != null);
+    // The agent the form is not editing keeps its own key, untouched.
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"api_key\":\"sk-other\"") != null);
+    // A view signal is not config: the document a person saves never names it.
+    try std.testing.expect(std.mem.indexOf(u8, body, "api_key_set") == null);
 }
 
 test "a save from the form keeps the fields the form has no input for" {

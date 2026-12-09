@@ -120,7 +120,7 @@ const Stub = struct {
         return std.fmt.allocPrint(arena, "{s},\"persisted\":false}}", .{document[0 .. document.len - 1]}) catch document;
     }
 
-    /// The settings document: the default model, every model a chat may pick, and never a key.
+    /// The settings document: the default model, every model a chat may pick, and the key each one holds.
     fn documentJson(self: *Stub, arena: std.mem.Allocator, with_provider: bool) []const u8 {
         // `stray_default` is what an older config answered: the default names a model the list does not carry.
         const entries = if (self.stray_default)
@@ -132,7 +132,7 @@ const Stub = struct {
         else
             std.fmt.allocPrint(
                 arena,
-                "\"gpt-4o-mini\":{{\"provider\":\"openai\",\"base_url\":\"https://api.openai.com/v1\",\"max_steps\":8,\"shell_timeout_sec\":30,\"api_key_set\":true{s}}},\"gpt-5\":{{\"provider\":\"anthropic\",\"model\":\"claude-sonnet-4-5\",\"base_url\":\"https://api.anthropic.com/v1\",\"max_steps\":8,\"shell_timeout_sec\":30}}",
+                "\"gpt-4o-mini\":{{\"provider\":\"openai\",\"base_url\":\"https://api.openai.com/v1\",\"api_key\":\"sk-stored\",\"max_steps\":8,\"shell_timeout_sec\":30,\"api_key_set\":true{s}}},\"gpt-5\":{{\"provider\":\"anthropic\",\"model\":\"claude-sonnet-4-5\",\"base_url\":\"https://api.anthropic.com/v1\",\"max_steps\":8,\"shell_timeout_sec\":30,\"api_key_set\":false}}",
                 .{self.knobsJson(arena)},
             ) catch "";
         return std.fmt.allocPrint(
@@ -1122,11 +1122,11 @@ test "the settings JSON is a face of its own, and the agent picker switches this
     try std.testing.expect(std.mem.indexOf(u8, document, "\"model\": \"gpt-4o-mini\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, document, "\"gpt-5\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, document, "\n") != null);
-    // Each model keeps its own vendor and endpoint in the document, and no key is ever written there.
+    // Each model keeps its own vendor, endpoint and key in the document — and no view flag rides along.
     try std.testing.expect(std.mem.indexOf(u8, document, "\"provider\": \"anthropic\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, document, "claude-sonnet-4-5") != null);
-    try std.testing.expect(std.mem.indexOf(u8, document, "\"api_key\":") == null);
-    try std.testing.expect(std.mem.indexOf(u8, document, "\"api_key_set\": true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, document, "\"api_key\": \"sk-stored\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, document, "api_key_set") == null);
 
     // A document that is not JSON never leaves the window, and the head says so.
     booted.app.vm.settings.debounce_ms = 0;

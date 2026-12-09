@@ -176,6 +176,12 @@ this repo stays small because every tool earns its description.
   `PlanReader` bound to the store and the session id in `App.runNow`) is asked again each iteration, so
   `instructions.withPlan` puts an edit made mid-run into the very next prompt — that is what survives a compaction.
   `tool.Context.session_id` is the only plumbing: a plan tool refuses a call with no session instead of guessing.
+- **The settings document carries the key; the Koneksi field does not.** `GET /api/config` emits `api_key` per agent
+  (the value the config file holds, beside `base_url`) plus `api_key_set`, which stays the card dot's signal and is
+  stripped from the document by `wire.withoutViewFlags` — a view flag is not config, and it must never reach a file a
+  person saves. A key the environment supplied is never written to disk, so it never appears in the document; the
+  flag covers it. The card's own field stays a *replacement* field (placeholder "Key tersimpan · ••••••••"), so the
+  window never puts a stored secret in a text box — the JSON face is the one place the value is visible.
 - **A memory is a note in the same SQLite, searched with LIKE.** `memories(content, tags, created_at)` is per
   data directory, not per chat, and it has no FTS5 (the vendored amalgamation may not compile it in) — every word
   becomes `LIKE '%word%' ESCAPE '\'`, so `%` and `_` in a search are the characters typed, not wildcards. `limit`
@@ -221,6 +227,10 @@ this repo stays small because every tool earns its description.
   half references `SSL_*` from its HTTP/2 TLS module, and its probe only takes the system path when both headers
   are present — otherwise the link dies on 12 undefined `SSL_*` symbols. `.github/workflows/ci.yml` installs both
   before building.
+- **`--data-dir` does not move the config file — `--config` does.** A save writes to the path `resolveConfig`
+  chose: `--config`, else `AGENT_PABRIK_CONFIG`, else `./agent-pabrik.json` under the **process's cwd**. So a
+  scratch `serve --data-dir /tmp/x` started from the repo still rewrites the repo's own `agent-pabrik.json`, key
+  and all; pass `--config /tmp/x/agent-pabrik.json` when the DB is meant to be scratch too.
 - **A label's bytes must live in the model, not in a copy — the Tools card shipped ten rows of `▯▯▯▯▯▯▯`.** `const row =
   vm.settings.toolsView()[i]` copies the struct onto the stack, `row.name[0..len]` is a slice into that dead copy,
   and a widget keeps only the pointer, so the frame painted after the closure returned and every row read the same

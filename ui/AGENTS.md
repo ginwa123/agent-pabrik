@@ -148,11 +148,14 @@ ui/src/e2e_test.zig      the acceptance path, headless, through the glinlandui D
 - **A settings change that names a model edits that entry and nothing else.** The form always sends the name, so
   `App.apply` must not move the global endpoint, key or ceiling on a form save — otherwise the key typed for one
   model is handed to the next vendor's run.
-- **A read must never wipe the key box.** No backend echoes a key, so `Settings.key_drafts` keeps what this window
-  typed, per model, and `readSettings` fills the box from it — otherwise a read that lands mid-typing (or the one
-  that follows a chat switch) makes the key look like it vanished.
+- **A read must never wipe the key box.** The Koneksi field is a *replacement* field: it shows what this window
+  typed, never the stored secret, so `Settings.key_drafts` keeps that per model and `readSettings` fills the box
+  from it — otherwise a read that lands mid-typing (or the one that follows a chat switch) makes the key look lost.
 - **The two settings faces are one document.** `rebuildDocument` and `writeDocument` lay the form's own entry over
-  the backend's document (`wire.documentWithForm`), key included, so Form ↔ JSON never show different values.
+  the backend's document (`wire.documentWithForm`), key included, so Form ↔ JSON never show different values. The
+  JSON face is the config file, so it *does* carry `api_key` — from the form when the person typed one, otherwise
+  from `FormModel.stored_api_key` (the value the backend already holds). `api_key_set` is the card dot's signal and
+  is stripped by `wire.withoutViewFlags`: a view flag is not config and must never reach a saved file.
 - **A settings document always resolves.** `Config.normalize` makes the default model name a listed entry before
   anything reads it, and a document that still names an unlisted model is edited on the first model it lists —
   never left as a form whose step count is zero, which refuses every save without saying why.

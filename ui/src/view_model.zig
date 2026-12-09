@@ -1665,7 +1665,7 @@ pub const ViewModel = struct {
             self.settings.models[index].name_len = putInto(self.settings.models[index].name[0..], entry.name);
             self.settings.models[index].vendor_len = putInto(self.settings.models[index].vendor[0..], entry.provider);
             self.settings.models[index].model_len = putInto(self.settings.models[index].model[0..], if (entry.model.len > 0) entry.model else entry.name);
-            self.settings.models[index].key_set = entry.api_key_set;
+            self.settings.models[index].key_set = entry.api_key_set or entry.api_key.len > 0;
             // A read that lands while someone is clicking must not undo the click: the form keeps its own list.
             if (!opts.keep_form and entry.name.len > 0 and std.mem.eql(u8, entry.name, if (current) |value| value.name else "")) {
                 self.settings.tool_off_count = 0;
@@ -1700,10 +1700,21 @@ pub const ViewModel = struct {
             .max_steps = self.stepsOrNull() orelse self.settings.steps_backend,
             .shell_timeout_sec = self.settings.timeout_sec,
             .api_key = std.mem.trim(u8, self.settings.keyText(), " \t"),
+            .stored_api_key = self.storedKey(),
             .reasoning_effort = std.mem.trim(u8, self.settings.effortText(), " \t"),
             .thinking = std.mem.trim(u8, self.settings.thinkingText(), " \t"),
             .thinking_budget = std.fmt.parseInt(u32, budget, 10) catch 0,
         };
+    }
+
+    /// The key the backend already holds for the agent the form shows: the JSON face shows the file's own value.
+    fn storedKey(self: *const ViewModel) []const u8 {
+        const name = self.settings.modelText();
+        if (name.len == 0 or self.settings_models != .object) return "";
+        const entry = self.settings_models.object.get(name) orelse return "";
+        if (entry != .object) return "";
+        const key = entry.object.get("api_key") orelse return "";
+        return if (key == .string) key.string else "";
     }
 
     /// The JSON the box shows: the form's own entry laid over the backend's document, pretty when it fits.
