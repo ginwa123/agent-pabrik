@@ -646,11 +646,11 @@ fn settingsCardBody(scope: *Scope) void {
     }
 }
 
-/// A card's name and the one line that says what the fields under it decide.
-fn cardHead(scope: *Scope, title: []const u8, hint: []const u8) void {
+/// A card's name and the one line that says what the fields under it decide: the tag is the section, never the copy.
+fn cardHead(scope: *Scope, section: view_model.Section, title: []const u8, hint: []const u8) void {
     const t = scope.vm.theme;
     label(.{ .label = .{ .text = title, .size = t.type_scale.label, .color = t.colors.text } });
-    wrapped(scope, frame.formatText("app.settings.card.{s}", .{title}), hint, t.type_scale.caption, t.colors.text_dim, cardTextWidth());
+    wrapped(scope, frame.formatText("app.settings.card.{s}", .{@tagName(section)}), hint, t.type_scale.caption, t.colors.text_dim, cardTextWidth());
 }
 
 /// A helper line under a field: the mock's small grey sentence.
@@ -667,7 +667,7 @@ fn fieldHintWidth(scope: *Scope, id: []const u8, text: []const u8, width: f32) v
 fn agentCard(scope: *Scope) void {
     const t = scope.vm.theme;
     const w = words(scope.vm);
-    cardHead(scope, w.card_title[0], w.card_hint[0]);
+    cardHead(scope, .agent, w.card_title[0], w.card_hint[0]);
     box(.{
         .id = .{ .text = "app.settings.agents" },
         .direction = .row,
@@ -762,7 +762,7 @@ fn providerSegment(scope: *Scope, kind: view_model.Provider, click: *const fn (?
 fn koneksiCard(scope: *Scope) void {
     const t = scope.vm.theme;
     const w = words(scope.vm);
-    cardHead(scope, w.card_title[1], w.card_hint[1]);
+    cardHead(scope, .koneksi, w.card_title[1], w.card_hint[1]);
     label(.{ .label = .{ .text = "Endpoint", .size = t.type_scale.caption, .color = t.colors.text_dim } });
     settingsField(scope, 1);
 
@@ -851,7 +851,7 @@ fn testWords(vm: *ViewModel) []const u8 {
 
 fn perilakuCard(scope: *Scope) void {
     const w = words(scope.vm);
-    cardHead(scope, w.card_title[2], w.card_hint[2]);
+    cardHead(scope, .perilaku, w.card_title[2], w.card_hint[2]);
     box(.{
         .id = .{ .text = "app.settings.perilaku.row" },
         .direction = .row,
@@ -921,7 +921,7 @@ fn effortSegments(scope: *Scope) void {
 
 fn lanjutanCard(scope: *Scope) void {
     const w = words(scope.vm);
-    cardHead(scope, w.card_title[3], w.card_hint[3]);
+    cardHead(scope, .lanjutan, w.card_title[3], w.card_hint[3]);
     box(.{
         .id = .{ .text = "app.settings.lanjutan.row" },
         .direction = .row,
@@ -995,7 +995,7 @@ fn budgetColumn(scope: *Scope) void {
 
 fn toolsCard(scope: *Scope) void {
     const w = words(scope.vm);
-    cardHead(scope, w.tools_title, w.tools_hint);
+    cardHead(scope, .tools, w.tools_title, w.tools_hint);
     box(.{
         .id = .{ .text = "app.settings.tools" },
         .direction = .column,
@@ -1028,7 +1028,7 @@ fn toolRowChildren(scope: *Scope) void {
     const vm = scope.vm;
     const t = vm.theme;
     const index = scope.block;
-    const tool = vm.settings.toolsView()[index];
+    const tool = &vm.settings.toolsView()[index];
     const name = tool.name[0..tool.name_len];
     const on = vm.settings.toolEnabled(name);
     label(.{ .label = .{ .text = name, .size = t.type_scale.body, .color = if (on) t.colors.text else t.colors.text_dim } });
@@ -1044,7 +1044,8 @@ fn onToggleToolRow(raw: ?*anyopaque) void {
     const ctx: *view_model.ViewModel.ChoiceCtx = @ptrCast(@alignCast(raw.?));
     const view = ctx.vm.settings.toolsView();
     if (ctx.index >= view.len) return;
-    ctx.vm.toggleAgentTool(view[ctx.index].name[0..view[ctx.index].name_len]);
+    const tool = &view[ctx.index];
+    ctx.vm.toggleAgentTool(tool.name[0..tool.name_len]);
 }
 
 /// One labelled field, by its index in `view_model.settings_fields`.

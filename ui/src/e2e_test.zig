@@ -1607,6 +1607,8 @@ test "each agent's tools are turned off one by one, and the save says which are 
     try booted.driver.click("app.settings.rail.4");
     booted.driver.frame();
     try std.testing.expect(booted.driver.exists("app.settings.tool.0"));
+    // The row names the tool it turns off, and the name is the registry's own: not a box, not a blank.
+    try booted.driver.expectText("command");
 
     // One click turns that tool off, and the save carries the list that is left.
     booted.app.vm.settings.debounce_ms = 0;

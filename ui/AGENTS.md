@@ -97,9 +97,11 @@ ui/src/e2e_test.zig      the acceptance path, headless, through the glinlandui D
   already running — finishes the teardown and frees the stream. `Live` is refcounted: the frame and the
   pump each hold one reference, so whichever lets go first cannot free it under the other. The test
   `retiring a stream never waits for the socket its reader is closing` pins this down.
-- **A widget's text must outlive the frame**, so never hand it a slice of a loop copy: `for (slice) |item|`
-  copies, the copy dies at the end of the iteration, and the frame paints garbage glyphs. Iterate by
-  pointer (`|*item|`) when the label points into the item.
+- **A widget's text must outlive the frame**, so never hand it a slice of a copy: `for (slice) |item|` and
+  `const item = slice[i]` both copy, the copy dies before the frame paints, and every glyph becomes a box
+  (the settings Tools card shipped that way once: ten rows of `▯▯▯▯▯▯▯` because `tool.name` pointed into the
+  loop's own stack slot). Iterate by pointer (`|*item|`, `&slice[i]`) whenever a label, id or tooltip points
+  into the item, and let the E2E assert the row's real words with `driver.expectText`.
 - **The stream and the backlog must render a turn identically.** `pushEventLine` (one live message) and
   `appendMessage` (the GET backlog) both emit the agent's text first, then one entry per tool call; both go
   through `pushCall`/`pushReport`/`tool_view`, and if they drift the transcript rewrites itself when a chat is reopened.
