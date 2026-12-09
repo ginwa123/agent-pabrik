@@ -41,6 +41,15 @@ pub const builtin_tools: usize = 10;
 /// Everything a run may see, including the three that browse an MCP catalog when one is configured.
 pub const max_exposed_tools: usize = builtin_tools + 3;
 
+/// The built-ins by name, in the order a run exposes them: the bit an agent's `tools` list selects.
+pub const tool_names = [builtin_tools][]const u8{
+    "command",     "process",  "read_file",   "write_file",  "text_replace",
+    "remove_file", "get_plan", "update_plan", "save_memory", "load_memory",
+};
+
+/// Every built-in: what an agent that names no tools gets.
+pub const all_tools: u16 = (@as(u16, 1) << builtin_tools) - 1;
+
 /// The ten built-ins every run carries, in the order a run exposes them, as definitions alone.
 pub fn builtinDefinitions(buffer: *[builtin_tools]tool.Definition) []tool.Definition {
     buffer.* = .{
@@ -72,6 +81,8 @@ pub const ModelRow = struct {
     api_key: [256]u8 = undefined,
     reasoning_effort: [16]u8 = undefined,
     thinking: [8]u8 = undefined,
+    /// The built-ins this agent may use, one bit per name in `tool_names`; `all_tools` means every one.
+    tools_mask: u16 = all_tools,
     name_len: usize = 0,
     model_len: usize = 0,
     base_url_len: usize = 0,
@@ -391,7 +402,7 @@ pub const App = struct {
             .io = self.io,
             .model = try self.modelFor(allocator, session),
             .system_prompt = system_prompt,
-            .tools = self.exposedTools(&runner, &tools),
+            .tools = self.exposedFor(&runner, &tools, session.model),
             .conversation = session.conversation(),
             .cancel = cancel,
             .clock = self.clock,
@@ -401,6 +412,30 @@ pub const App = struct {
             .session_id = session.id,
             .plan = .{ .ptr = &plan_binder, .read = PlanBinder.read },
         });
+    }
+
+    /// The mask of built-ins one agent may use: every one when it names none, and every one for an unknown name.
+    pub fn toolsFor(self: *const App, name: []const u8) u16 {
+        for (self.model_slices[0..self.model_rows_count], 0..) |entry, index| {
+            if (std.mem.eql(u8, entry.name, name)) return self.model_rows[index].tools_mask;
+        }
+        return all_tools;
+    }
+
+    /// The run's surface for one agent: the built-ins it may use, and the catalog browsers when there is a catalog.
+    pub fn exposedFor(self: *App, runner: *command.Runner, buffer: *[max_exposed_tools]tool.Tool, agent: []const u8) tool.Registry {
+        const all = self.exposedTools(runner, buffer);
+        const mask = self.toolsFor(agent);
+        if (mask == all_tools) return all;
+        var kept: usize = 0;
+        for (all.tools, 0..) |entry, index| {
+            // The catalog browsers sit past the built-ins: an agent that picked tools still reaches them.
+            const wanted = if (index < builtin_tools) (mask & (@as(u16, 1) << @intCast(index))) != 0 else true;
+            if (!wanted) continue;
+            buffer[kept] = entry;
+            kept += 1;
+        }
+        return .{ .tools = buffer[0..kept] };
     }
 
     /// The tools one run exposes: the built-ins, plus the three that browse a catalog when there is one.
@@ -439,7 +474,7 @@ pub const App = struct {
         mcp_servers: ?[]const config_mod.McpServerConfig = null,
     };
 
-    pub const SettingsFailure = error{ ModelTooLong, BaseUrlTooLong, ApiKeyTooLong, InvalidBaseUrl, TooManyModels, ModelNameEmpty, TooManyMcpServers, McpServerNameEmpty, McpServerTooLong, InvalidMcpUrl, McpServerTransport };
+    pub const SettingsFailure = error{ ModelTooLong, BaseUrlTooLong, ApiKeyTooLong, InvalidBaseUrl, TooManyModels, ModelNameEmpty, TooManyMcpServers, McpServerNameEmpty, McpServerTooLong, InvalidMcpUrl, McpServerTransport, UnknownTool };
 
     /// Install a change now: the next run uses it, and so does every session created from here on.
     pub fn apply(self: *App, settings: Settings) SettingsFailure!void {
@@ -612,6 +647,7 @@ pub const App = struct {
                 row.api_key_len = copySetting(row.api_key[0..], kept[index][0..kept_lens[index]]);
                 row.reasoning_effort_len = copySetting(row.reasoning_effort[0..], entry.reasoning_effort);
                 row.thinking_len = copySetting(row.thinking[0..], entry.thinking);
+                row.tools_mask = if (entry.tools) |names| (maskFromNames(names) orelse return error.UnknownTool) else all_tools;
                 self.model_slices[index] = .{
                     .name = row.name[0..row.name_len],
                     .provider = entry.provider,
@@ -747,7 +783,7 @@ pub const App = struct {
         return out.toOwnedSlice();
     }
 
-    /// One model as the document shows it: what it dials and what it asks — never a key, and no field that only repeats the name.
+    /// One model as the document shows it: what it dials and what it asks — never a key, only whether one is stored.
     fn writeModel(self: *App, writer: *std.Io.Writer, entry: config_mod.ModelConfig) !void {
         const kind = entry.providerOr(self.config.provider);
         try std.json.Stringify.value(entry.name, .{}, writer);
@@ -760,10 +796,67 @@ pub const App = struct {
         try std.json.Stringify.value(self.baseUrlFor(entry, kind), .{}, writer);
         const limits = self.limitsFor(entry.name);
         try writer.print(",\"max_steps\":{d},\"shell_timeout_sec\":{d}", .{ limits.max_steps, limits.shell_timeout_sec });
+        // The window says "Key tersimpan" from this alone: the key itself never leaves the process.
+        try writer.print(",\"api_key_set\":{s}", .{if (self.resolve(entry.name).api_key.len > 0) "true" else "false"});
+        try self.writeTools(writer, entry.name);
         try writeReasoningKnobs(writer, entry);
         try writer.writeAll("}");
     }
+
+    /// The tools an agent may use, as the documents spell them: only when it picked a subset of the built-ins.
+    fn writeTools(self: *App, writer: *std.Io.Writer, name: []const u8) !void {
+        const mask = self.toolsFor(name);
+        if (mask == all_tools) return;
+        try writer.writeAll(",\"tools\":[");
+        var written: usize = 0;
+        for (tool_names, 0..) |tool_name, index| {
+            if (mask & (@as(u16, 1) << @intCast(index)) == 0) continue;
+            if (written > 0) try writer.writeAll(",");
+            try std.json.Stringify.value(tool_name, .{}, writer);
+            written += 1;
+        }
+        try writer.writeAll("]");
+    }
+
+    /// The result of one connection test: what the vendor said, in its own words, and whether it answered at all.
+    pub const TestResult = struct {
+        ok: bool,
+        message: []const u8,
+    };
+
+    /// One tiny completion through the named agent, so the pane's "uji koneksi" proves the endpoint and the key.
+    pub fn testAgent(self: *App, scratch: std.mem.Allocator, name: []const u8) TestResult {
+        const dialled = self.providerNamed(scratch, name, "") catch |err| return .{ .ok = false, .message = @errorName(err) };
+        const messages = [_]message.Message{.{ .role = .user, .content = "ping", .at_ms = self.clock.nowMs() }};
+        _ = dialled.ask(.{
+            .allocator = scratch,
+            .io = self.io,
+            .system_prompt = "Answer with the single word ok.",
+            .messages = &messages,
+        }) catch |err| {
+            const detail = dialled.failure();
+            return .{ .ok = false, .message = if (detail.len > 0) detail else @errorName(err) };
+        };
+        return .{ .ok = true, .message = "ok" };
+    }
 };
+
+/// The bits a list of tool names means: none for an empty list, and null for a name that is not a built-in.
+fn maskFromNames(names: []const []const u8) ?u16 {
+    if (names.len == 0) return 0;
+    var mask: u16 = 0;
+    for (names) |name| {
+        const trimmed = std.mem.trim(u8, name, " \t");
+        var found = false;
+        for (tool_names, 0..) |known, index| {
+            if (!std.mem.eql(u8, known, trimmed)) continue;
+            mask |= @as(u16, 1) << @intCast(index);
+            found = true;
+        }
+        if (!found) return null;
+    }
+    return mask;
+}
 
 /// The servers as both documents spell them, so the JSON face and the file can never disagree about a transport.
 fn writeServers(writer: *std.Io.Writer, servers: []const config_mod.McpServerConfig) !void {
@@ -1101,8 +1194,9 @@ test "the settings the window reads never carry the key itself" {
     const body = try app.settingsJson(allocator);
 
     try std.testing.expect(std.mem.indexOf(u8, body, "sk-secret") == null);
-    // No key field of any kind either: the document has no way to spell a key, not even a flag about one.
-    try std.testing.expect(std.mem.indexOf(u8, body, "api_key") == null);
+    // A flag says whether one is stored; there is no field that could carry the key itself.
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"api_key\":") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"api_key_set\":true") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "/mcp") != null);
 }
 
@@ -1128,10 +1222,11 @@ test "a second change to the same model keeps the key the first one stored" {
     try std.testing.expectEqualStrings("https://example.invalid/v1", entry.base_url);
     try std.testing.expectEqual(@as(?usize, 4), entry.max_steps);
     try std.testing.expectEqualStrings("sk-typed", app.resolve("researcher").api_key);
-    // And the document never spells out the key the entry holds.
+    // And the document never spells out the key the entry holds, only that it holds one.
     const body = try app.settingsJson(allocator);
     try std.testing.expect(std.mem.indexOf(u8, body, "sk-typed") == null);
-    try std.testing.expect(std.mem.indexOf(u8, body, "api_key") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"api_key\":") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"api_key_set\":true") != null);
 }
 
 test "a key saved for one model is not handed to the model beside it" {
@@ -1280,8 +1375,8 @@ test "the settings document lists each model with its vendor, and never its key"
     const researcher = models.get("researcher").?.object;
     try std.testing.expectEqualStrings("openai", researcher.get("provider").?.string);
     try std.testing.expectEqualStrings("https://api.openai.com/v1", researcher.get("base_url").?.string);
-    // Nothing about a key; the model it asks is always there, named by the field rather than implied by the key.
-    try std.testing.expect(researcher.get("api_key_set") == null);
+    // Whether a key is stored is a flag the pane reads; the key itself is never in the document.
+    try std.testing.expect(researcher.get("api_key_set").?.bool);
     try std.testing.expect(researcher.get("api_key") == null);
     try std.testing.expectEqualStrings("researcher", researcher.get("model").?.string);
     const worker = models.get("worker").?.object;
@@ -1301,7 +1396,8 @@ test "the settings document lists each model with its vendor, and never its key"
     const bare_body = try bare.settingsJson(allocator);
     const bare_root = (try std.json.parseFromSliceLeaky(std.json.Value, allocator, bare_body, .{ .allocate = .alloc_always })).object;
     try std.testing.expectEqual(@as(usize, 1), bare_root.get("agents").?.object.count());
-    try std.testing.expect(bare_root.get("agents").?.object.get("solo") != null);
+    const solo = bare_root.get("agents").?.object.get("solo").?.object;
+    try std.testing.expect(!solo.get("api_key_set").?.bool);
 }
 
 /// A fake vendor: one request, recorded, answered with an OpenAI-shaped reply — no network, no real key.
@@ -1676,4 +1772,91 @@ test "one run reads, edits, writes and deletes a file, keeps a plan, and remembe
     // And the plan written mid-run reached the very next prompt: that is what makes it survive a compaction.
     try std.testing.expect(std.mem.indexOf(u8, scripted_model.last_system_prompt, "## Current Plan") != null);
     try std.testing.expect(std.mem.indexOf(u8, scripted_model.last_system_prompt, "- [ ] ship it") != null);
+}
+
+test "a connection test through an agent that answers reports ok" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const dir = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{temporary.sub_path});
+
+    const app = try App.init(allocator, std.testing.io, .{ .data_dir = dir });
+    defer app.deinit();
+    try app.apply(.{ .models = &.{.{ .name = "solo", .provider = .scripted }} });
+
+    const result = app.testAgent(allocator, "solo");
+
+    try std.testing.expect(result.ok);
+    try std.testing.expectEqualStrings("ok", result.message);
+}
+
+test "a connection test through an agent with no key says so without opening a socket" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const dir = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{temporary.sub_path});
+
+    const app = try App.init(allocator, std.testing.io, .{ .data_dir = dir });
+    defer app.deinit();
+    // An endpoint nothing listens on: if the failure were the socket, the test would be slow and say ConnectionRefused.
+    try app.apply(.{ .models = &.{.{ .name = "bare", .provider = .openai, .base_url = "https://127.0.0.1:9/v1" }} });
+
+    const result = app.testAgent(allocator, "bare");
+
+    try std.testing.expect(!result.ok);
+    try std.testing.expect(std.mem.indexOf(u8, result.message, "NoApiKey") != null);
+}
+
+test "an agent that names its tools runs with those tools, and one that names none keeps them all" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const dir = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{temporary.sub_path});
+
+    const app = try App.init(allocator, std.testing.io, .{ .data_dir = dir });
+    defer app.deinit();
+    try app.apply(.{ .models = &.{
+        .{ .name = "reader", .provider = .scripted, .tools = &.{ "read_file", "get_plan" } },
+        .{ .name = "open", .provider = .scripted },
+    } });
+
+    var runner = command.Runner.init(std.testing.io, .{});
+    var buffer: [max_exposed_tools]tool.Tool = undefined;
+
+    // The list is the surface: no command, no write, no memory — only what the agent may use.
+    const reader = app.exposedFor(&runner, &buffer, "reader");
+    try std.testing.expectEqual(@as(usize, 2), reader.tools.len);
+    try std.testing.expectEqualStrings("read_file", reader.tools[0].definition.name);
+    try std.testing.expectEqualStrings("get_plan", reader.tools[1].definition.name);
+
+    // An agent that names no tools carries every built-in, which is the default.
+    var all_buffer: [max_exposed_tools]tool.Tool = undefined;
+    try std.testing.expectEqual(builtin_tools, app.exposedFor(&runner, &all_buffer, "open").tools.len);
+
+    // The document says what the agent may use, and says nothing when it may use everything.
+    const body = try app.settingsJson(allocator);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"tools\":[\"read_file\",\"get_plan\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"tools\":[\"command\"") == null);
+}
+
+test "a tool name this process does not have is refused rather than silently dropped" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const dir = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{temporary.sub_path});
+
+    const app = try App.init(allocator, std.testing.io, .{ .data_dir = dir });
+    defer app.deinit();
+
+    try std.testing.expectError(error.UnknownTool, app.apply(.{ .models = &.{
+        .{ .name = "odd", .provider = .scripted, .tools = &.{"teleport"} },
+    } }));
 }

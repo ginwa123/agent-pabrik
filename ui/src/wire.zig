@@ -76,6 +76,11 @@ pub const ModelEntry = struct {
     reasoning_effort: []const u8 = "",
     thinking: []const u8 = "",
     thinking_budget: u32 = 0,
+    /// Whether this agent has a key stored: a boolean only, so the pane can say so without ever holding the key.
+    api_key_set: bool = false,
+    /// The tools this agent may use; `tools_set` false means it named none, which is every built-in.
+    tools: []const []const u8 = &.{},
+    tools_set: bool = false,
 };
 
 /// The agents in a settings body, in the order the document lists them.
@@ -113,6 +118,9 @@ pub fn modelEntries(arena: std.mem.Allocator, models: std.json.Value) ![]ModelEn
             .reasoning_effort = fieldText(detail, "reasoning_effort"),
             .thinking = fieldText(detail, "thinking"),
             .thinking_budget = fieldBudget(detail, "thinking_budget"),
+            .api_key_set = fieldFlag(detail, "api_key_set"),
+            .tools = fieldNames(arena, detail, "tools"),
+            .tools_set = detail.get("tools") != null,
         };
     }
     return entries;
@@ -138,6 +146,64 @@ fn fieldCount(map: std.json.ObjectMap, key: []const u8) usize {
     const value = map.get(key) orelse return 0;
     if (value != .integer or value.integer <= 0) return 0;
     return @intCast(value.integer);
+}
+
+/// What one connection test answered: whether the agent's endpoint and key work, and what came back when they did not.
+pub const TestOutcome = struct {
+    ok: bool = false,
+    message: []const u8 = "",
+};
+
+pub fn testOutcome(arena: std.mem.Allocator, body: []const u8) !TestOutcome {
+    const document = try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{ .allocate = .alloc_always });
+    if (document != .object) return .{};
+    return .{
+        .ok = fieldFlag(document.object, "ok"),
+        .message = fieldText(document.object, "message"),
+    };
+}
+
+/// The agents a document lists, plus one more that copies `form`: what a save writes when a new agent is added.
+pub fn withAgent(arena: std.mem.Allocator, models: std.json.Value, name: []const u8, form: FormModel) !std.json.Value {
+    var map = try std.json.ObjectMap.init(arena, &.{}, &.{});
+    if (models == .object) {
+        var iterator = models.object.iterator();
+        while (iterator.next()) |entry| try map.put(arena, entry.key_ptr.*, entry.value_ptr.*);
+    }
+    var agent = try std.json.ObjectMap.init(arena, &.{}, &.{});
+    try agent.put(arena, "provider", .{ .string = try arena.dupe(u8, form.provider) });
+    try agent.put(arena, "model", .{ .string = try arena.dupe(u8, form.model) });
+    try agent.put(arena, "base_url", .{ .string = try arena.dupe(u8, form.base_url) });
+    if (form.max_steps > 0) try agent.put(arena, "max_steps", .{ .integer = @intCast(form.max_steps) });
+    if (form.shell_timeout_sec > 0) try agent.put(arena, "shell_timeout_sec", .{ .integer = @intCast(form.shell_timeout_sec) });
+    if (form.reasoning_effort.len > 0) try agent.put(arena, "reasoning_effort", .{ .string = try arena.dupe(u8, form.reasoning_effort) });
+    if (form.thinking.len > 0) try agent.put(arena, "thinking", .{ .string = try arena.dupe(u8, form.thinking) });
+    if (form.thinking_budget > 0) try agent.put(arena, "thinking_budget", .{ .integer = @intCast(form.thinking_budget) });
+    try map.put(arena, try arena.dupe(u8, name), .{ .object = agent });
+    return .{ .object = map };
+}
+
+/// A list of names a document carries, empty when it names none.
+fn fieldNames(arena: std.mem.Allocator, map: std.json.ObjectMap, key: []const u8) []const []const u8 {
+    const value = map.get(key) orelse return &.{};
+    const list = switch (value) {
+        .array => |array| array,
+        else => return &.{},
+    };
+    const names = arena.alloc([]const u8, list.items.len) catch return &.{};
+    var at: usize = 0;
+    for (list.items) |item| {
+        if (item != .string or item.string.len == 0) continue;
+        names[at] = item.string;
+        at += 1;
+    }
+    return names[0..at];
+}
+
+/// A flag a backend sends as a boolean, false when it says nothing.
+fn fieldFlag(map: std.json.ObjectMap, key: []const u8) bool {
+    const value = map.get(key) orelse return false;
+    return value == .bool and value.bool;
 }
 
 /// A token budget: a number a vendor takes, or zero when the entry names none.
@@ -230,6 +296,9 @@ pub fn settingsDocument(arena: std.mem.Allocator, default_model: []const u8, mod
 
 /// One model as the window's form holds it: the values the JSON face must show so the two faces cannot disagree.
 pub const FormModel = struct {
+    /// The tools the agent may use; `tools_set` false leaves the list out, which means every tool.
+    tools: []const []const u8 = &.{},
+    tools_set: bool = false,
     name: []const u8 = "",
     provider: []const u8 = "",
     base_url: []const u8 = "",
@@ -272,6 +341,14 @@ pub fn documentWithForm(arena: std.mem.Allocator, default_model: []const u8, mod
     if (form.shell_timeout_sec > 0) try entry.put(arena, "shell_timeout_sec", .{ .integer = form.shell_timeout_sec });
     // The one field no backend ever sends back: it is here only because this window typed it.
     if (form.api_key.len > 0) try entry.put(arena, "api_key", .{ .string = form.api_key });
+    // Every tool enabled is the default, so the document says nothing at all in that case.
+    if (form.tools_set) {
+        var picked = std.json.Array.init(arena);
+        for (form.tools) |tool_name| try picked.append(.{ .string = tool_name });
+        try entry.put(arena, "tools", .{ .array = picked });
+    } else {
+        _ = entry.orderedRemove("tools");
+    }
     // The reasoning knobs: written while the form names one, dropped when the form leaves it empty.
     if (form.reasoning_effort.len > 0) try entry.put(arena, "reasoning_effort", .{ .string = form.reasoning_effort });
     if (form.thinking.len > 0) try entry.put(arena, "thinking", .{ .string = form.thinking });
@@ -513,4 +590,40 @@ test "a form save carries the MCP servers the backend named, untouched" {
         .base_url = "https://opencode.ai/v1",
     }, false);
     try std.testing.expect(std.mem.indexOf(u8, plain, "mcp_servers") == null);
+}
+
+test "the form's tool list reaches the document, and an unset list leaves the key out" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const models = try parse(std.json.Value, allocator, "{\"solo\":{\"provider\":\"openai\",\"base_url\":\"https://api.openai.com/v1\"}}");
+    const servers: std.json.Value = .{ .null = {} };
+
+    const picked = try documentWithForm(allocator, "solo", models, servers, .{
+        .name = "solo",
+        .provider = "openai",
+        .base_url = "https://api.openai.com/v1",
+        .model = "solo",
+        .max_steps = 8,
+        .tools = &.{ "read_file", "get_plan" },
+        .tools_set = true,
+    }, false);
+    try std.testing.expect(std.mem.indexOf(u8, picked, "\"tools\":[\"read_file\",\"get_plan\"]") != null);
+
+    const none = try documentWithForm(allocator, "solo", models, servers, .{
+        .name = "solo",
+        .provider = "openai",
+        .base_url = "https://api.openai.com/v1",
+        .model = "solo",
+        .tools_set = true,
+    }, false);
+    try std.testing.expect(std.mem.indexOf(u8, none, "\"tools\":[]") != null);
+
+    const all = try documentWithForm(allocator, "solo", models, servers, .{
+        .name = "solo",
+        .provider = "openai",
+        .base_url = "https://api.openai.com/v1",
+        .model = "solo",
+    }, false);
+    try std.testing.expect(std.mem.indexOf(u8, all, "\"tools\"") == null);
 }

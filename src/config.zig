@@ -23,6 +23,8 @@ pub const ModelConfig = struct {
     thinking: []const u8 = "",
     /// The budget that thinking may spend, in tokens; 0 means half the reply ceiling.
     thinking_budget: u32 = 0,
+    /// The built-in tools this agent may use, by name; null means every tool, an empty list means none.
+    tools: ?[]const []const u8 = null,
 
     /// The id the vendor knows this model by: the entry's own, or its name.
     pub fn modelId(self: ModelConfig) []const u8 {
@@ -181,6 +183,9 @@ pub const RawFile = struct {
     shell_timeout_sec: ?u32 = null,
 };
 
+/// The most tool names one agent may name: the built-ins it could pick from.
+pub const max_agent_tools: usize = 16;
+
 pub const ModelListFailure = error{ ModelListInvalid, UnknownProvider, InvalidThinkingMode, OutOfMemory };
 
 pub fn parseFile(allocator: std.mem.Allocator, bytes: []const u8) !FileConfig {
@@ -208,7 +213,7 @@ pub fn modelsFrom(allocator: std.mem.Allocator, value: std.json.Value) ModelList
             var iterator = map.iterator();
             var at: usize = 0;
             while (iterator.next()) |item| : (at += 1) {
-                var entry = try entryFrom(item.value_ptr.*);
+                var entry = try entryFrom(allocator, item.value_ptr.*);
                 entry.name = item.key_ptr.*;
                 entries[at] = entry;
             }
@@ -219,7 +224,7 @@ pub fn modelsFrom(allocator: std.mem.Allocator, value: std.json.Value) ModelList
             for (list.items, 0..) |item, index| {
                 entries[index] = switch (item) {
                     .string => |name| .{ .name = name },
-                    .object => try entryFrom(item),
+                    .object => try entryFrom(allocator, item),
                     else => return error.ModelListInvalid,
                 };
             }
@@ -229,7 +234,7 @@ pub fn modelsFrom(allocator: std.mem.Allocator, value: std.json.Value) ModelList
     }
 }
 
-fn entryFrom(value: std.json.Value) ModelListFailure!ModelConfig {
+fn entryFrom(allocator: std.mem.Allocator, value: std.json.Value) ModelListFailure!ModelConfig {
     const map = switch (value) {
         .object => |object| object,
         else => return error.ModelListInvalid,
@@ -250,6 +255,12 @@ fn entryFrom(value: std.json.Value) ModelListFailure!ModelConfig {
     entry.reasoning_effort = std.mem.trim(u8, textIn(map, "reasoning_effort"), " \t");
     entry.thinking = try thinkingMode(textIn(map, "thinking"));
     if (positive(map, "thinking_budget")) |value_integer| entry.thinking_budget = @intCast(@min(value_integer, max_thinking_budget));
+    if (map.get("tools")) |tools| {
+        entry.tools = stringsFrom(allocator, tools, max_agent_tools) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.ModelListInvalid,
+        };
+    }
     return entry;
 }
 

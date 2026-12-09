@@ -268,6 +268,135 @@ fn conversationChildren(scope: *Scope) void {
 
 // ---- settings ----------------------------------------------------------------------------------
 
+/// A section of the pane as the rail names it: the label and the card it opens.
+const rail_items = [_]struct { section: view_model.Section, text: []const u8 }{
+    .{ .section = .agent, .text = "Agent" },
+    .{ .section = .koneksi, .text = "Koneksi" },
+    .{ .section = .perilaku, .text = "Perilaku" },
+    .{ .section = .lanjutan, .text = "Lanjutan" },
+    .{ .section = .tools, .text = "Tools" },
+};
+
+/// Every word the pane says, in the two languages it speaks: the mock's Indonesian, and the app's English.
+const Words = struct {
+    rail: [5][]const u8,
+    card_title: [5][]const u8,
+    card_hint: [5][]const u8,
+    fields: [8][]const u8,
+    add_agent: []const u8,
+    ganti_key: []const u8,
+    test_label: []const u8,
+    salin: []const u8,
+    reload: []const u8,
+    provider_hint: []const u8,
+    agent_name_hint: []const u8,
+    agent_model_hint: []const u8,
+    key_hint: []const u8,
+    steps_hint: []const u8,
+    effort_hint: []const u8,
+    test_untested: []const u8,
+    test_testing: []const u8,
+    test_ok: []const u8,
+    test_failed: []const u8,
+    save_reading: []const u8,
+    save_saving: []const u8,
+    save_invalid: []const u8,
+    key_stored: []const u8,
+    key_empty: []const u8,
+    budget_placeholder: []const u8,
+    json_hint: []const u8,
+    tools_title: []const u8,
+    tools_hint: []const u8,
+    tool_on: []const u8,
+    tool_off: []const u8,
+};
+
+const words_id: Words = .{
+    .rail = .{ "Agent", "Koneksi", "Perilaku", "Lanjutan", "Tools" },
+    .card_title = .{ "Agent", "Koneksi", "Perilaku", "Lanjutan · khusus Anthropic", "MCP dan Tools" },
+    .card_hint = .{
+        "Agent yang dipakai chat baru. Tiap agent punya model, endpoint, dan key sendiri.",
+        "Key bersifat write-only: tidak pernah dikirim balik ke layar.",
+        "Seberapa jauh agent boleh berjalan dan seberapa dalam ia berpikir.",
+        "Tidak berlaku untuk provider openai saat ini, jadi dibuat redup.",
+        "Dua cara klien mengakses tools backend ini, dan apa yang boleh dipanggil agent.",
+    },
+    .fields = .{ "Nama agent", "Endpoint", "API key", "Langkah maksimal", "Reasoning effort", "Thinking", "Thinking budget (token)", "Model" },
+    .add_agent = "+ Agent baru",
+    .ganti_key = "Ganti key",
+    .test_label = "Uji koneksi",
+    .salin = "Salin",
+    .reload = "Muat ulang",
+    .provider_hint = "Scripted menjawab offline (prompt = shell command). OpenAI dan Anthropic butuh endpoint dan key.",
+    .agent_name_hint = "Dipakai chat untuk memilih agent ini",
+    .agent_model_hint = "Nama model yang diminta agent",
+    .key_hint = "Menyimpan tanpa mengisi key akan mempertahankan yang lama.",
+    .steps_hint = "Berhenti dan melapor setelah langkah ini",
+    .effort_hint = "Makin tinggi, makin teliti tetapi lebih lambat.",
+    .test_untested = "Belum diuji sejak perubahan terakhir",
+    .test_testing = "Menguji…",
+    .test_ok = "Tersambung",
+    .test_failed = "Gagal tersambung",
+    .save_reading = "membaca…",
+    .save_saving = "menyimpan…",
+    .save_invalid = "tidak tersimpan",
+    .key_stored = "Key tersimpan · ••••••••",
+    .key_empty = "Tempel API key…",
+    .budget_placeholder = "Kosong = setengah batas balasan",
+    .json_hint = "Pengaturan yang sama sebagai satu dokumen: kedua wajah menampilkan nilai yang sama. Jeda setelah ketikan terakhir menyimpannya; dokumen yang bukan JSON tidak pernah dikirim.",
+    .tools_title = "Tool agent ini",
+    .tools_hint = "Matikan yang tidak boleh dipakai agent ini. Semua mati berarti agent tidak punya tool sama sekali; bawaan adalah semua dipakai.",
+    .tool_on = "dipakai",
+    .tool_off = "tidak dipakai",
+};
+
+const words_en: Words = .{
+    .rail = .{ "Agent", "Connection", "Behaviour", "Advanced", "Tools" },
+    .card_title = .{ "Agent", "Connection", "Behaviour", "Advanced · Anthropic only", "MCP and tools" },
+    .card_hint = .{
+        "The agent a new chat starts on. Every agent keeps its own model, endpoint and key.",
+        "A key is write-only: it is never sent back to the screen.",
+        "How far the agent may run, and how deeply it thinks before it answers.",
+        "Not in force for the openai provider right now, so it is shown dimmed.",
+        "Two ways a client reaches this backend's tools, and what the agent may call.",
+    },
+    .fields = .{ "Agent name", "Endpoint", "API key", "Max steps", "Reasoning effort", "Thinking", "Thinking budget (tokens)", "Model" },
+    .add_agent = "+ New agent",
+    .ganti_key = "Change key",
+    .test_label = "Test connection",
+    .salin = "Copy",
+    .reload = "Reload",
+    .provider_hint = "Scripted answers offline (the prompt is the shell command). OpenAI and Anthropic need an endpoint and a key.",
+    .agent_name_hint = "The key a chat picks this agent by",
+    .agent_model_hint = "The model name this agent asks",
+    .key_hint = "Saving without a key keeps the one already stored.",
+    .steps_hint = "It stops and reports after this many steps",
+    .effort_hint = "Higher is more careful and slower.",
+    .test_untested = "Not tested since the last change",
+    .test_testing = "Testing…",
+    .test_ok = "Connected",
+    .test_failed = "Could not connect",
+    .save_reading = "reading…",
+    .save_saving = "saving…",
+    .save_invalid = "not saved",
+    .key_stored = "Key stored · ••••••••",
+    .key_empty = "Paste an API key…",
+    .budget_placeholder = "Empty = half the reply ceiling",
+    .json_hint = "The same settings as one document: both faces show the same values. A pause after the last key saves it; a document that is not JSON is never sent.",
+    .tools_title = "This agent's tools",
+    .tools_hint = "Turn off what this agent may not use. All off means no tools at all; the default is every tool on.",
+    .tool_on = "on",
+    .tool_off = "off",
+};
+
+/// The words in force: the toggle in the head decides, and every string below comes from here.
+fn words(vm: *ViewModel) *const Words {
+    return if (vm.settings.language == .en) &words_en else &words_id;
+}
+
+/// The green the key row shows when a key is stored; the theme has no success role, and this is the only place that needs one.
+const key_stored: glinlandui.Color = glinlandui.Color.rgb(0x7a, 0xb0, 0x7a);
+
 fn settingsPane(scope: *Scope) void {
     const t = scope.vm.theme;
     box(.{
@@ -276,30 +405,25 @@ fn settingsPane(scope: *Scope) void {
         .w = .grow,
         .h = .grow,
         .bg = t.colors.background,
-        .pad = props.Pad.all(16),
-        .gap = .{ .px = 10 },
+        .pad = props.Pad.all(22),
+        .gap = .{ .px = 16 },
     }, scope, settingsChildren);
 }
 
 fn settingsChildren(scope: *Scope) void {
-    const t = scope.vm.theme;
     box(.{
         .id = .{ .text = "app.settings.head" },
         .direction = .row,
         .w = .grow,
         .child_align = .{ .y = .center },
-        .gap = .{ .px = 8 },
+        .gap = .{ .px = 10 },
     }, scope, settingsHead);
-
-    scroll(.{
-        .id = .{ .text = "app.settings.form" },
-        .direction = .vertical,
+    box(.{
+        .id = .{ .text = "app.settings.body" },
+        .direction = .row,
         .w = .grow,
         .h = .grow,
-        .bg = t.colors.background,
-        .thumb_bg = t.colors.surface_variant,
-        .thumb_hover_bg = t.colors.primary,
-        .gap = .{ .px = 6 },
+        .gap = .{ .px = 20 },
     }, scope, settingsBody);
 }
 
@@ -307,13 +431,32 @@ fn settingsChildren(scope: *Scope) void {
 fn settingsHead(scope: *Scope) void {
     const vm = scope.vm;
     const t = vm.theme;
-    label(.{ .label = .{ .text = "Settings", .size = t.type_scale.title, .color = t.colors.text } });
-    label(.{ .label = .{
-        .text = saveLabel(vm.settings.saveState()),
-        .size = t.type_scale.caption,
-        .color = saveColor(t, vm.settings.saveState()),
-    } });
-    spacer(.{ .text = "app.settings.head.space" });
+    box(.{
+        .id = .{ .text = "app.settings.head.text" },
+        .direction = .row,
+        .w = .grow,
+        .gap = .{ .px = 8 },
+        .child_align = .{ .y = .center },
+    }, scope, headTitle);
+    box(.{
+        .id = .{ .text = "app.settings.lang" },
+        .direction = .row,
+        .bg = t.colors.surface_variant,
+        .radius = props.Radius.all(8),
+        .pad = props.Pad.all(2),
+        .gap = .{ .px = 2 },
+    }, scope, settingsLanguages);
+    if (vm.settings.dirty or vm.settings.saveState() == .invalid) {
+        button(.{
+            .id = .{ .text = "app.settings.reload" },
+            .label = .{ .text = words(vm).reload, .size = t.type_scale.label, .color = t.colors.text },
+            .bg = t.colors.surface,
+            .hover_bg = t.colors.hover,
+            .radius = props.Radius.all(6),
+            .pad = props.Pad.axes(5, 10),
+            .on_click = .{ .f = onReloadSettings, .ctx = vm },
+        });
+    }
     box(.{
         .id = .{ .text = "app.settings.modes" },
         .direction = .row,
@@ -322,27 +465,28 @@ fn settingsHead(scope: *Scope) void {
         .pad = props.Pad.all(2),
         .gap = .{ .px = 2 },
     }, scope, settingsSegments);
-    if (vm.settings.dirty or vm.settings.saveState() == .invalid) {
-        button(.{
-            .id = .{ .text = "app.settings.reload" },
-            .label = .{ .text = "Reload", .size = t.type_scale.label, .color = t.colors.text },
-            .bg = t.colors.surface,
-            .hover_bg = t.colors.hover,
-            .radius = props.Radius.all(6),
-            .pad = props.Pad.axes(5, 10),
-            .on_click = .{ .f = onReloadSettings, .ctx = vm },
-        });
-    }
     iconButton(scope, "app.settings.close", "×", false, t.type_scale.title, .{ .f = onCloseSettings, .ctx = vm });
 }
 
+fn headTitle(scope: *Scope) void {
+    const vm = scope.vm;
+    const t = vm.theme;
+    label(.{ .label = .{ .text = "Settings", .size = t.type_scale.title, .color = t.colors.text } });
+    // The save speaks only when it has something to say: the quiet head is the happy path.
+    const state = vm.settings.saveState();
+    if (state != .idle) {
+        label(.{ .label = .{ .text = saveLabel(vm, state), .size = t.type_scale.caption, .color = saveColor(t, state) } });
+    }
+}
+
 /// What the head says the auto-save is doing, in the one word that fits.
-fn saveLabel(state: view_model.SaveState) []const u8 {
+fn saveLabel(vm: *ViewModel, state: view_model.SaveState) []const u8 {
+    const w = words(vm);
     return switch (state) {
-        .reading => "reading…",
-        .saving, .pending => "saving…",
-        .invalid => "not saved",
-        .idle => "saved",
+        .reading => w.save_reading,
+        .saving, .pending => w.save_saving,
+        .invalid => w.save_invalid,
+        .idle => w.save_saving,
     };
 }
 
@@ -353,6 +497,44 @@ fn saveColor(t: theme_mod.Theme, state: view_model.SaveState) glinlandui.Color {
         .saving, .pending, .reading => t.colors.primary,
         .idle => t.colors.text_dim,
     };
+}
+
+/// The language the pane speaks: two letters, and every word the pane says follows them.
+fn settingsLanguages(scope: *Scope) void {
+    settingsLanguage(scope, .id, "ID");
+    settingsLanguage(scope, .en, "EN");
+}
+
+fn settingsLanguage(scope: *Scope, language: view_model.Language, text: []const u8) void {
+    const t = scope.vm.theme;
+    const active = scope.vm.settings.language == language;
+    scope.glyph = text;
+    scope.glyph_fg = if (active) t.colors.on_primary else t.colors.text_dim;
+    scope.glyph_size = t.type_scale.label;
+    box(.{
+        .id = .{ .text = switch (language) {
+            .id => "app.settings.lang.id",
+            .en => "app.settings.lang.en",
+        } },
+        .bg = if (active) t.colors.primary else null,
+        .hover_bg = if (active) t.colors.primary_hover else t.colors.hover,
+        .radius = props.Radius.all(6),
+        .pad = props.Pad.axes(4, 9),
+        .on_click = .{ .f = switch (language) {
+            .id => onLanguageId,
+            .en => onLanguageEn,
+        }, .ctx = scope.vm },
+    }, scope, glyphChild);
+}
+
+fn onLanguageId(raw: ?*anyopaque) void {
+    const vm: *ViewModel = @ptrCast(@alignCast(raw.?));
+    vm.setLanguage(.id);
+}
+
+fn onLanguageEn(raw: ?*anyopaque) void {
+    const vm: *ViewModel = @ptrCast(@alignCast(raw.?));
+    vm.setLanguage(.en);
 }
 
 /// Form or JSON: one segmented control, so the pane says both what the settings are and how to change them.
@@ -383,11 +565,498 @@ fn settingsSegment(scope: *Scope, mode: view_model.SettingsMode, text: []const u
     }, scope, glyphChild);
 }
 
+/// The rail, then the card it picked: one decision at a time, on a pane this tall.
 fn settingsBody(scope: *Scope) void {
+    const t = scope.vm.theme;
+    box(.{
+        .id = .{ .text = "app.settings.rail" },
+        .direction = .column,
+        .w = .{ .fixed = 190 },
+        .gap = .{ .px = 2 },
+    }, scope, settingsRail);
+    scroll(.{
+        .id = .{ .text = "app.settings.form" },
+        .direction = .vertical,
+        .w = .grow,
+        .h = .grow,
+        .bg = t.colors.background,
+        .thumb_bg = t.colors.surface_variant,
+        .thumb_hover_bg = t.colors.primary,
+        .gap = .{ .px = 12 },
+        .pad = .{ .px = 0 },
+    }, scope, settingsFace);
+}
+
+fn settingsRail(scope: *Scope) void {
+    const texts = words(scope.vm).rail;
+    for (rail_items, 0..) |item, index| railItem(scope, item.section, texts[index], index);
+}
+
+fn railItem(scope: *Scope, section: view_model.Section, text: []const u8, index: usize) void {
+    const vm = scope.vm;
+    const t = vm.theme;
+    const active = vm.settings.section == section;
+    scope.glyph = text;
+    scope.glyph_fg = if (active) t.colors.text else t.colors.text_dim;
+    scope.glyph_size = t.type_scale.body;
+    box(.{
+        .id = .{ .indexed = .{ .prefix = "app.settings.rail", .index = @intCast(index) } },
+        .w = .grow,
+        .bg = if (active) t.colors.surface else null,
+        .hover_bg = t.colors.hover,
+        .radius = props.Radius.all(8),
+        .pad = props.Pad.axes(9, 12),
+        .on_click = .{ .f = onRail, .ctx = &vm.rail_ctxs[index] },
+    }, scope, glyphChild);
+}
+
+fn settingsFace(scope: *Scope) void {
     switch (scope.vm.settings.mode) {
-        .form => settingsForm(scope),
+        .form => {
+            // The form's own card never shows the running notice; a refusal has to be seen, though.
+            if (scope.vm.settings.notice_kind == .err) settingsNotice(scope);
+            settingsCard(scope);
+        },
         .json => settingsJson(scope),
     }
+}
+
+/// One card: surface, hairline, corners and room to breathe — the mock's whole visual language.
+fn settingsCard(scope: *Scope) void {
+    const t = scope.vm.theme;
+    box(.{
+        .id = .{ .text = "app.settings.card" },
+        .direction = .column,
+        .w = .grow,
+        .bg = t.colors.surface,
+        .radius = props.Radius.all(12),
+        .pad = props.Pad.all(20),
+        .gap = .{ .px = 14 },
+        .border = .{ .width = .{ .px = 1 }, .color = t.colors.divider },
+    }, scope, settingsCardBody);
+}
+
+fn settingsCardBody(scope: *Scope) void {
+    switch (scope.vm.settings.section) {
+        .agent => agentCard(scope),
+        .koneksi => koneksiCard(scope),
+        .perilaku => perilakuCard(scope),
+        .lanjutan => lanjutanCard(scope),
+        .tools => toolsCard(scope),
+    }
+}
+
+/// A card's name and the one line that says what the fields under it decide.
+fn cardHead(scope: *Scope, title: []const u8, hint: []const u8) void {
+    const t = scope.vm.theme;
+    label(.{ .label = .{ .text = title, .size = t.type_scale.label, .color = t.colors.text } });
+    wrapped(scope, frame.formatText("app.settings.card.{s}", .{title}), hint, t.type_scale.caption, t.colors.text_dim, cardTextWidth());
+}
+
+/// A helper line under a field: the mock's small grey sentence.
+fn fieldHint(scope: *Scope, id: []const u8, text: []const u8) void {
+    fieldHintWidth(scope, id, text, cardTextWidth());
+}
+
+fn fieldHintWidth(scope: *Scope, id: []const u8, text: []const u8, width: f32) void {
+    wrapped(scope, id, text, scope.vm.theme.type_scale.caption, scope.vm.theme.colors.text_dim, width);
+}
+
+// ---- agent -------------------------------------------------------------------------------------
+
+fn agentCard(scope: *Scope) void {
+    const t = scope.vm.theme;
+    const w = words(scope.vm);
+    cardHead(scope, w.card_title[0], w.card_hint[0]);
+    box(.{
+        .id = .{ .text = "app.settings.agents" },
+        .direction = .row,
+        .w = .grow,
+        .gap = .{ .px = 8 },
+        .child_align = .{ .y = .center },
+    }, scope, agentChips);
+    box(.{
+        .id = .{ .text = "app.settings.agent.columns" },
+        .direction = .row,
+        .w = .grow,
+        .gap = .{ .px = 14 },
+        .child_align = .{ .y = .bottom },
+    }, scope, agentColumns);
+    label(.{ .label = .{ .text = "Provider", .size = t.type_scale.caption, .color = t.colors.text_dim } });
+    box(.{
+        .id = .{ .text = "app.settings.provider" },
+        .direction = .row,
+        .w = .grow,
+        .gap = .{ .px = 4 },
+    }, scope, providerSegments);
+    fieldHint(scope, "app.settings.provider.hint", w.provider_hint);
+}
+
+/// The agent chips, then `+ Agent baru`: the dashed door the mock puts beside them.
+fn agentChips(scope: *Scope) void {
+    modelPickChips(scope);
+    const t = scope.vm.theme;
+    button(.{
+        .id = .{ .text = "app.settings.agent_new" },
+        .label = .{ .text = "+ Agent baru", .size = t.type_scale.caption, .color = t.colors.text_dim },
+        .bg = t.colors.surface,
+        .hover_bg = t.colors.hover,
+        .border = .{ .width = .{ .px = 1 }, .color = t.colors.divider },
+        .radius = props.Radius.all(10),
+        .pad = props.Pad.axes(4, 12),
+        .on_click = .{ .f = onAddAgent, .ctx = scope.vm },
+    });
+}
+
+fn agentColumns(scope: *Scope) void {
+    const column = props.Size{ .fixed = (cardTextWidth() - 14) / 2 };
+    box(.{
+        .id = .{ .text = "app.settings.agent.name.column" },
+        .direction = .column,
+        .w = column,
+        .gap = .{ .px = 6 },
+    }, scope, agentNameColumn);
+    box(.{
+        .id = .{ .text = "app.settings.agent.model.column" },
+        .direction = .column,
+        .w = column,
+        .gap = .{ .px = 6 },
+    }, scope, agentModelColumn);
+}
+
+fn agentNameColumn(scope: *Scope) void {
+    settingsField(scope, 0);
+    fieldHintWidth(scope, "app.settings.agent.name.hint", words(scope.vm).agent_name_hint, columnTextWidth());
+}
+
+fn agentModelColumn(scope: *Scope) void {
+    settingsField(scope, 7);
+    fieldHintWidth(scope, "app.settings.agent.model.hint", words(scope.vm).agent_model_hint, columnTextWidth());
+}
+
+/// The provider as a full-width segment: three equal halves of one decision.
+fn providerSegments(scope: *Scope) void {
+    const width = (cardTextWidth() - 8) / 3;
+    providerSegment(scope, .scripted, onScripted, width);
+    providerSegment(scope, .openai, onOpenai, width);
+    providerSegment(scope, .anthropic, onAnthropic, width);
+}
+
+fn providerSegment(scope: *Scope, kind: view_model.Provider, click: *const fn (?*anyopaque) void, width: f32) void {
+    const t = scope.vm.theme;
+    const active = scope.vm.settings.provider == kind;
+    button(.{
+        .id = .{ .text = frame.formatText("app.settings.{s}", .{@tagName(kind)}) },
+        .label = .{ .text = @tagName(kind), .size = t.type_scale.body, .color = if (active) t.colors.on_primary else t.colors.text },
+        .bg = if (active) t.colors.primary else t.colors.surface_variant,
+        .hover_bg = if (active) t.colors.primary_hover else t.colors.hover,
+        .w = .{ .fixed = width },
+        .h = .{ .fixed = 38 },
+        .radius = props.Radius.all(6),
+        .on_click = .{ .f = click, .ctx = scope.vm },
+    });
+}
+
+// ---- koneksi -----------------------------------------------------------------------------------
+
+fn koneksiCard(scope: *Scope) void {
+    const t = scope.vm.theme;
+    const w = words(scope.vm);
+    cardHead(scope, w.card_title[1], w.card_hint[1]);
+    label(.{ .label = .{ .text = "Endpoint", .size = t.type_scale.caption, .color = t.colors.text_dim } });
+    settingsField(scope, 1);
+
+    label(.{ .label = .{ .text = "API key", .size = t.type_scale.caption, .color = t.colors.text_dim } });
+    box(.{
+        .id = .{ .text = "app.settings.key.row" },
+        .direction = .row,
+        .w = .grow,
+        .gap = .{ .px = 10 },
+        .child_align = .{ .y = .center },
+    }, scope, keyRow);
+
+    fieldHint(scope, "app.settings.key.hint", words(scope.vm).key_hint);
+    box(.{
+        .id = .{ .text = "app.settings.test.row" },
+        .direction = .row,
+        .w = .grow,
+        .gap = .{ .px = 12 },
+        .child_align = .{ .y = .center },
+    }, scope, testRow);
+}
+
+fn keyRow(scope: *Scope) void {
+    const vm = scope.vm;
+    const t = vm.theme;
+    // The dot is the state, not decoration: green means the backend holds a key for this agent.
+    box(.{
+        .id = .{ .text = "app.settings.key.dot" },
+        .w = .{ .fixed = 9 },
+        .h = .{ .fixed = 9 },
+        .radius = props.Radius.all(5),
+        .bg = if (vm.settings.keyExists()) key_stored else t.colors.divider,
+    }, scope, quiet);
+    // The field says what is stored as its placeholder: a key is never sent back, so none is ever shown.
+    const field = &vm.settings_boxes[2];
+    field.value = settingsValue(vm, 2);
+    field.placeholder = if (vm.settings.keyExists()) words(vm).key_stored else words(vm).key_empty;
+    field.placeholder_fg = t.colors.text_dim;
+    textField(field);
+    button(.{
+        .id = .{ .text = "app.settings.key.change" },
+        .label = .{ .text = words(scope.vm).ganti_key, .size = t.type_scale.label, .color = t.colors.text },
+        .bg = t.colors.surface_variant,
+        .hover_bg = t.colors.hover,
+        .radius = props.Radius.all(6),
+        .pad = props.Pad.axes(8, 14),
+        .on_click = .{ .f = onGantiKey, .ctx = scope.vm },
+    });
+}
+
+fn testRow(scope: *Scope) void {
+    const vm = scope.vm;
+    const t = vm.theme;
+    button(.{
+        .id = .{ .text = "app.settings.test" },
+        .label = .{ .text = words(scope.vm).test_label, .size = t.type_scale.label, .color = t.colors.on_primary },
+        .bg = t.colors.primary,
+        .hover_bg = t.colors.primary_hover,
+        .radius = props.Radius.all(6),
+        .pad = props.Pad.axes(8, 16),
+        .on_click = .{ .f = onTestConnection, .ctx = vm },
+    });
+    label(.{ .label = .{
+        .text = testWords(vm),
+        .size = t.type_scale.caption,
+        .color = switch (vm.settings.test_state) {
+            .ok => key_stored,
+            .failed => danger,
+            else => t.colors.text_dim,
+        },
+    } });
+}
+
+/// What the status line beside the button says: never "ok" unless the backend really answered.
+fn testWords(vm: *ViewModel) []const u8 {
+    const w = words(vm);
+    return switch (vm.settings.test_state) {
+        .testing => w.test_testing,
+        .ok => w.test_ok,
+        .failed => if (vm.settings.testText().len > 0) vm.settings.testText() else w.test_failed,
+        else => w.test_untested,
+    };
+}
+
+// ---- perilaku ----------------------------------------------------------------------------------
+
+fn perilakuCard(scope: *Scope) void {
+    const w = words(scope.vm);
+    cardHead(scope, w.card_title[2], w.card_hint[2]);
+    box(.{
+        .id = .{ .text = "app.settings.perilaku.row" },
+        .direction = .row,
+        .w = .grow,
+        .gap = .{ .px = 16 },
+        .child_align = .{ .y = .top },
+    }, scope, perilakuColumns);
+}
+
+fn perilakuColumns(scope: *Scope) void {
+    const column = props.Size{ .fixed = (cardTextWidth() - 16) / 2 };
+    box(.{
+        .id = .{ .text = "app.settings.steps.column" },
+        .direction = .column,
+        .w = column,
+        .gap = .{ .px = 6 },
+    }, scope, stepsColumn);
+    box(.{
+        .id = .{ .text = "app.settings.effort.column" },
+        .direction = .column,
+        .w = column,
+        .gap = .{ .px = 6 },
+    }, scope, effortColumn);
+}
+
+fn stepsColumn(scope: *Scope) void {
+    settingsField(scope, 3);
+    fieldHintWidth(scope, "app.settings.steps.hint", words(scope.vm).steps_hint, columnTextWidth());
+}
+
+fn effortColumn(scope: *Scope) void {
+    const vm = scope.vm;
+    const t = vm.theme;
+    label(.{ .label = .{ .text = "Reasoning effort", .size = t.type_scale.caption, .color = t.colors.text_dim } });
+    box(.{
+        .id = .{ .text = "app.settings.effort.segments" },
+        .direction = .row,
+        .w = .grow,
+        .gap = .{ .px = 4 },
+    }, scope, effortSegments);
+    plainField(scope, 4);
+    fieldHintWidth(scope, "app.settings.effort.hint", words(scope.vm).effort_hint, columnTextWidth());
+}
+
+fn effortSegments(scope: *Scope) void {
+    const vm = scope.vm;
+    const t = vm.theme;
+    const width = ((cardTextWidth() - 16) / 2 - 12) / 4;
+    const current = std.mem.trim(u8, vm.settings.effortText(), " \t");
+    for (vm.effortChoices(), 0..) |choice, index| {
+        vm.effort_ctxs[index] = .{ .vm = vm, .index = index };
+        const active = std.mem.eql(u8, choice, current);
+        button(.{
+            .id = .{ .indexed = .{ .prefix = "app.settings.effort", .index = @intCast(index) } },
+            .label = .{ .text = choice, .size = t.type_scale.caption, .color = if (active) t.colors.on_primary else t.colors.text },
+            .bg = if (active) t.colors.primary else t.colors.surface_variant,
+            .hover_bg = if (active) t.colors.primary_hover else t.colors.hover,
+            .w = .{ .fixed = width },
+            .h = .{ .fixed = 32 },
+            .radius = props.Radius.all(6),
+            .on_click = .{ .f = onPickEffort, .ctx = &vm.effort_ctxs[index] },
+        });
+    }
+}
+
+// ---- lanjutan ----------------------------------------------------------------------------------
+
+fn lanjutanCard(scope: *Scope) void {
+    const w = words(scope.vm);
+    cardHead(scope, w.card_title[3], w.card_hint[3]);
+    box(.{
+        .id = .{ .text = "app.settings.lanjutan.row" },
+        .direction = .row,
+        .w = .grow,
+        .gap = .{ .px = 16 },
+        .child_align = .{ .y = .top },
+    }, scope, lanjutanColumns);
+}
+
+fn lanjutanColumns(scope: *Scope) void {
+    const column = props.Size{ .fixed = (cardTextWidth() - 16) / 2 };
+    box(.{
+        .id = .{ .text = "app.settings.thinking.column" },
+        .direction = .column,
+        .w = column,
+        .gap = .{ .px = 6 },
+    }, scope, thinkingColumn);
+    box(.{
+        .id = .{ .text = "app.settings.budget.column" },
+        .direction = .column,
+        .w = column,
+        .gap = .{ .px = 6 },
+    }, scope, budgetColumn);
+}
+
+fn thinkingColumn(scope: *Scope) void {
+    const vm = scope.vm;
+    const t = vm.theme;
+    label(.{ .label = .{ .text = "Thinking", .size = t.type_scale.caption, .color = t.colors.text_dim } });
+    box(.{
+        .id = .{ .text = "app.settings.thinking.segments" },
+        .direction = .row,
+        .w = .grow,
+        .gap = .{ .px = 4 },
+    }, scope, thinkingSegments);
+    plainField(scope, 5);
+}
+
+fn thinkingSegments(scope: *Scope) void {
+    const vm = scope.vm;
+    const t = vm.theme;
+    const width = ((cardTextWidth() - 16) / 2 - 8) / 3;
+    for (vm.thinkingChoices(), 0..) |choice, index| {
+        vm.thinking_ctxs[index] = .{ .vm = vm, .index = index };
+        const active = vm.thinkingSelected(choice);
+        button(.{
+            .id = .{ .indexed = .{ .prefix = "app.settings.thinking", .index = @intCast(index) } },
+            .label = .{ .text = choice, .size = t.type_scale.caption, .color = if (active) t.colors.on_primary else t.colors.text },
+            .bg = if (active) t.colors.primary else t.colors.surface_variant,
+            .hover_bg = if (active) t.colors.primary_hover else t.colors.hover,
+            .w = .{ .fixed = width },
+            .h = .{ .fixed = 32 },
+            .radius = props.Radius.all(6),
+            .on_click = .{ .f = onPickThinking, .ctx = &vm.thinking_ctxs[index] },
+        });
+    }
+}
+
+fn budgetColumn(scope: *Scope) void {
+    const vm = scope.vm;
+    const t = vm.theme;
+    label(.{ .label = .{ .text = "Thinking budget (token)", .size = t.type_scale.caption, .color = t.colors.text_dim } });
+    const field = &vm.settings_boxes[6];
+    field.value = settingsValue(vm, 6);
+    field.placeholder = words(vm).budget_placeholder;
+    field.placeholder_fg = t.colors.text_dim;
+    textField(field);
+}
+
+// ---- tools -------------------------------------------------------------------------------------
+
+fn toolsCard(scope: *Scope) void {
+    const w = words(scope.vm);
+    cardHead(scope, w.tools_title, w.tools_hint);
+    box(.{
+        .id = .{ .text = "app.settings.tools" },
+        .direction = .column,
+        .w = .grow,
+        .gap = .{ .px = 6 },
+    }, scope, toolRows);
+}
+
+fn toolRows(scope: *Scope) void {
+    const vm = scope.vm;
+    for (vm.settings.toolsView(), 0..) |_, index| {
+        vm.tool_ctxs[index] = .{ .vm = vm, .index = index };
+        scope.block = index;
+        box(.{
+            .id = .{ .indexed = .{ .prefix = "app.settings.tool", .index = @intCast(index) } },
+            .direction = .row,
+            .w = .grow,
+            .bg = vm.theme.colors.surface_variant,
+            .hover_bg = vm.theme.colors.hover,
+            .radius = props.Radius.all(8),
+            .pad = props.Pad.axes(8, 12),
+            .gap = .{ .px = 10 },
+            .child_align = .{ .y = .center },
+            .on_click = .{ .f = onToggleToolRow, .ctx = &vm.tool_ctxs[index] },
+        }, scope, toolRowChildren);
+    }
+}
+
+fn toolRowChildren(scope: *Scope) void {
+    const vm = scope.vm;
+    const t = vm.theme;
+    const index = scope.block;
+    const tool = vm.settings.toolsView()[index];
+    const name = tool.name[0..tool.name_len];
+    const on = vm.settings.toolEnabled(name);
+    label(.{ .label = .{ .text = name, .size = t.type_scale.body, .color = if (on) t.colors.text else t.colors.text_dim } });
+    box(.{ .id = .{ .text = frame.formatText("app.settings.tool.{d}.space", .{index}) }, .w = .grow, .h = .{ .fixed = 1 } }, scope, quiet);
+    label(.{ .label = .{
+        .text = if (on) words(vm).tool_on else words(vm).tool_off,
+        .size = t.type_scale.caption,
+        .color = if (on) t.colors.primary else t.colors.text_dim,
+    } });
+}
+
+fn onToggleToolRow(raw: ?*anyopaque) void {
+    const ctx: *view_model.ViewModel.ChoiceCtx = @ptrCast(@alignCast(raw.?));
+    const view = ctx.vm.settings.toolsView();
+    if (ctx.index >= view.len) return;
+    ctx.vm.toggleAgentTool(view[ctx.index].name[0..view[ctx.index].name_len]);
+}
+
+/// One labelled field, by its index in `view_model.settings_fields`.
+fn settingsField(scope: *Scope, index: usize) void {
+    const vm = scope.vm;
+    const t = vm.theme;
+    label(.{ .label = .{ .text = words(vm).fields[index], .size = t.type_scale.label, .color = t.colors.text } });
+    const field = &vm.settings_boxes[index];
+    field.value = settingsValue(vm, index);
+    field.w = .grow;
+    field.placeholder = "";
+    textField(field);
 }
 
 /// The last thing the pane said: what it is running, what it saved, or what has to be fixed before it can.
@@ -408,84 +1077,27 @@ fn settingsNotice(scope: *Scope) void {
 fn settingsNoticeText(scope: *Scope) void {
     const vm = scope.vm;
     const t = vm.theme;
-    wrapped(scope, "app.settings.notice.text", vm.settings.noticeText(), t.type_scale.caption, noticeColor(t, vm.settings.notice_kind), settingsTextWidth() - 20);
+    wrapped(scope, "app.settings.notice.text", vm.settings.noticeText(), t.type_scale.caption, noticeColor(t, vm.settings.notice_kind), cardTextWidth() - 20);
 }
 
-/// A section: its name, then one line saying what the fields under it decide.
-fn sectionTitle(scope: *Scope, name: []const u8, hint: []const u8) void {
-    const t = scope.vm.theme;
-    label(.{ .label = .{ .text = name, .size = t.type_scale.label, .color = t.colors.text } });
-    wrapped(scope, frame.formatText("app.settings.hint.{s}", .{name}), hint, t.type_scale.caption, t.colors.text_dim, settingsTextWidth());
+fn onAddAgent(raw: ?*anyopaque) void {
+    const vm: *ViewModel = @ptrCast(@alignCast(raw.?));
+    vm.addAgent();
 }
 
-/// One labelled field, by its index in `view_model.settings_fields`.
-fn settingsField(scope: *Scope, index: usize) void {
-    const vm = scope.vm;
-    const t = vm.theme;
-    label(.{ .label = .{ .text = view_model.settings_fields[index].label, .size = t.type_scale.caption, .color = t.colors.text_dim } });
-    const field = &vm.settings_boxes[index];
-    field.value = settingsValue(vm, index);
-    textField(field);
+fn onGantiKey(raw: ?*anyopaque) void {
+    const vm: *ViewModel = @ptrCast(@alignCast(raw.?));
+    vm.gantiKey();
 }
 
-/// The form face: one section per decision, and every edit saves itself.
-fn settingsForm(scope: *Scope) void {
-    const vm = scope.vm;
-    const t = vm.theme;
+fn onTestConnection(raw: ?*anyopaque) void {
+    const vm: *ViewModel = @ptrCast(@alignCast(raw.?));
+    vm.testConnection();
+}
 
-    settingsNotice(scope);
-
-    sectionTitle(scope, "Provider", "scripted answers offline — the prompt is the shell command. openai and anthropic need an endpoint and a key.");
-    box(.{
-        .id = .{ .text = "app.settings.provider" },
-        .direction = .row,
-        .w = .grow,
-        .gap = .{ .px = 8 },
-    }, scope, providerButtons);
-
-    sectionTitle(scope, "Agents", "The agent a new chat starts on; the chips switch it. Every agent keeps its own vendor, model, endpoint and key.");
-    settingsField(scope, 0);
-    settingsField(scope, 7);
-    if (vm.settings.modelsView().len > 0) {
-        box(.{
-            .id = .{ .text = "app.settings.agents" },
-            .direction = .row,
-            .w = .grow,
-            .gap = .{ .px = 6 },
-        }, scope, modelPickChips);
-    } else {
-        wrapped(scope, "app.settings.nomodels", "the backend reported no model list — Reload reads it again", t.type_scale.caption, t.colors.text_dim, settingsTextWidth());
-    }
-
-    sectionTitle(scope, "Endpoint and key", "This model's own endpoint and key. A key is write-only: it is never sent back, and a save that names no key keeps the one already stored.");
-    settingsField(scope, 1);
-    settingsField(scope, 2);
-
-    sectionTitle(scope, "Limits", "Steps one run may take before it stops and reports back.");
-    settingsField(scope, 3);
-
-    sectionTitle(scope, "Reasoning", "A model that thinks says so first; the chat shows it dimmed above the answer. openai-compatible wires take the effort, Anthropic the switch and its budget. A chip fills the field; typing anything else is allowed.");
-    settingsField(scope, 4);
-    effortChips(scope);
-    settingsField(scope, 5);
-    thinkingChips(scope);
-    settingsField(scope, 6);
-
-    sectionTitle(scope, "MCP", "Two ways a client reaches this backend's tools. One click copies one, ready to paste.");
-    mcpLine(scope, "app.settings.mcp.http", "HTTP", vm.settings.mcpHttpText(), .{ .f = onCopyMcpHttp, .ctx = vm });
-    mcpLine(scope, "app.settings.mcp.stdio", "stdio", vm.settings.mcpStdioText(), .{ .f = onCopyMcpStdio, .ctx = vm });
-
-    sectionTitle(scope, "Tools", "What the agent may call on this machine.");
-    for (vm.settings.tools[0..vm.settings.tool_count], 0..) |tool, index| {
-        wrapped(
-            scope,
-            frame.formatText("app.settings.tool.{d}", .{index}),
-            frame.formatText("{s} — {s}", .{ tool.name[0..tool.name_len], tool.description[0..tool.description_len] }),
-            t.type_scale.body,
-            t.colors.text,
-            settingsTextWidth(),
-        );
-    }
+fn onRail(raw: ?*anyopaque) void {
+    const ctx: *view_model.ViewModel.ChoiceCtx = @ptrCast(@alignCast(raw.?));
+    ctx.vm.selectSectionIndex(ctx.index);
 }
 
 /// The JSON face: the same settings as one document, committed by a pause and never while it is unreadable.
@@ -494,7 +1106,7 @@ fn settingsJson(scope: *Scope) void {
     const t = vm.theme;
 
     settingsNotice(scope);
-    wrapped(scope, "app.settings.json.hint", "The same settings as one document: both faces show the form's values. A pause after the last key saves it; a document that is not JSON is never sent.", t.type_scale.caption, t.colors.text_dim, settingsTextWidth());
+    wrapped(scope, "app.settings.json.hint", words(vm).json_hint, t.type_scale.caption, t.colors.text_dim, settingsTextWidth());
 
     const json = &vm.settings_json;
     json.value = vm.settings.jsonText();
@@ -538,7 +1150,7 @@ fn mcpLineChildren(scope: *Scope) void {
     spacer(.{ .text = frame.formatText("{s}.space", .{scope.key}) });
     button(.{
         .id = .{ .text = frame.formatText("{s}.copy", .{scope.key}) },
-        .label = .{ .text = "Copy", .size = t.type_scale.caption, .color = t.colors.text },
+        .label = .{ .text = words(scope.vm).salin, .size = t.type_scale.caption, .color = t.colors.text },
         .bg = t.colors.surface_variant,
         .hover_bg = t.colors.hover,
         .radius = props.Radius.all(6),
@@ -631,16 +1243,6 @@ fn onCopyJson(raw: ?*anyopaque) void {
     vm.copyJson();
 }
 
-fn onCopyMcpHttp(raw: ?*anyopaque) void {
-    const vm: *ViewModel = @ptrCast(@alignCast(raw.?));
-    vm.copyMcpHttp();
-}
-
-fn onCopyMcpStdio(raw: ?*anyopaque) void {
-    const vm: *ViewModel = @ptrCast(@alignCast(raw.?));
-    vm.copyMcpStdio();
-}
-
 fn onFormMode(raw: ?*anyopaque) void {
     const vm: *ViewModel = @ptrCast(@alignCast(raw.?));
     vm.setMode(.form);
@@ -649,27 +1251,6 @@ fn onFormMode(raw: ?*anyopaque) void {
 fn onJsonMode(raw: ?*anyopaque) void {
     const vm: *ViewModel = @ptrCast(@alignCast(raw.?));
     vm.setMode(.json);
-}
-
-fn providerButtons(scope: *Scope) void {
-    providerButton(scope, .scripted, onScripted);
-    providerButton(scope, .openai, onOpenai);
-    providerButton(scope, .anthropic, onAnthropic);
-}
-
-/// One provider toggle: the active one is the accent, the other is a surface.
-fn providerButton(scope: *Scope, kind: view_model.Provider, click: *const fn (?*anyopaque) void) void {
-    const t = scope.vm.theme;
-    const active = scope.vm.settings.provider == kind;
-    button(.{
-        .id = .{ .text = frame.formatText("app.settings.{s}", .{@tagName(kind)}) },
-        .label = .{ .text = @tagName(kind), .size = t.type_scale.label, .color = if (active) t.colors.on_primary else t.colors.text },
-        .bg = if (active) t.colors.primary else t.colors.surface,
-        .hover_bg = if (active) t.colors.primary_hover else t.colors.hover,
-        .radius = props.Radius.all(6),
-        .pad = props.Pad.axes(6, 14),
-        .on_click = .{ .f = click, .ctx = scope.vm },
-    });
 }
 
 fn onScripted(raw: ?*anyopaque) void {
@@ -687,7 +1268,16 @@ fn onAnthropic(raw: ?*anyopaque) void {
     vm.chooseProvider(.anthropic);
 }
 
-/// The setting a field at `index` edits, as the text it should show.
+/// A field whose label the control above already says: no second caption.
+fn plainField(scope: *Scope, index: usize) void {
+    const vm = scope.vm;
+    const field = &vm.settings_boxes[index];
+    field.value = settingsValue(vm, index);
+    field.w = .grow;
+    field.placeholder = "";
+    textField(field);
+}
+
 fn settingsValue(vm: *ViewModel, index: usize) []const u8 {
     return switch (index) {
         0 => vm.settings.modelText(),
@@ -990,8 +1580,18 @@ fn lineTextWidth(card: bool) f32 {
 
 /// The width the settings pane's own text may take: the pane beside the sidebar, less its padding.
 fn settingsTextWidth() f32 {
-    // The pane, less its padding and the scrollbar's gutter: text that touches the bar is text about to be cut.
-    return @max(160, frame.viewport().w - sidebar_w.px - 1 - 32 - 14);
+    // The pane, less its padding, its rail, the gap after the rail and the scrollbar's gutter.
+    return @max(160, frame.viewport().w - sidebar_w.px - 1 - 44 - 190 - 20 - 14);
+}
+
+/// The width a card's own text may take: the pane less the card's padding on both sides.
+fn cardTextWidth() f32 {
+    return @max(140, settingsTextWidth() - 40);
+}
+
+/// The width one of a card's two columns may take: the gap between them comes off the card's own width.
+fn columnTextWidth() f32 {
+    return @max(120, (cardTextWidth() - 14) / 2);
 }
 
 /// The width the open chat's title may take: the header, less the picker and the header's own padding.

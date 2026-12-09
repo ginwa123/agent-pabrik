@@ -77,20 +77,29 @@ pub const NoticeKind = enum { info, ok, err };
 /// Which face the settings pane shows: the form, or the same settings as one JSON document.
 pub const SettingsMode = enum { form, json };
 
+/// The pane's rail: one card per decision, and the rail picks which one is on screen.
+pub const Section = enum { agent, koneksi, perilaku, lanjutan, tools };
+
+/// What the last connection test said, so the button's status line is never a decoration.
+pub const TestState = enum { untested, stale, testing, ok, failed };
+
+/// The language the pane speaks: Indonesian as the mock spells it, or English for the rest of the app.
+pub const Language = enum { id, en };
+
 /// What the head of the pane reports about the auto-save.
 pub const SaveState = enum { idle, pending, saving, reading, invalid };
 
 pub const Provider = enum { scripted, openai, anthropic };
 
 pub const settings_fields = [_]struct { id: []const u8, label: []const u8 }{
-    .{ .id = "settings.model", .label = "Agent name — the key a chat picks" },
+    .{ .id = "settings.model", .label = "Nama agent" },
     .{ .id = "settings.base_url", .label = "Endpoint" },
     .{ .id = "settings.api_key", .label = "API key" },
-    .{ .id = "settings.max_steps", .label = "Max steps" },
-    .{ .id = "settings.reasoning_effort", .label = "Reasoning effort — low / medium / high (openai)" },
-    .{ .id = "settings.thinking", .label = "Thinking — on / auto / off (anthropic)" },
-    .{ .id = "settings.thinking_budget", .label = "Thinking budget — tokens (empty means half the reply ceiling)" },
-    .{ .id = "settings.vendor_model", .label = "Model — the model name this agent asks" },
+    .{ .id = "settings.max_steps", .label = "Langkah maksimal" },
+    .{ .id = "settings.reasoning_effort", .label = "Reasoning effort" },
+    .{ .id = "settings.thinking", .label = "Thinking" },
+    .{ .id = "settings.thinking_budget", .label = "Thinking budget (token)" },
+    .{ .id = "settings.vendor_model", .label = "Model" },
 };
 
 /// What this window typed for one model. The backend never sends a key back, so the pane keeps its own draft.
@@ -110,6 +119,14 @@ pub const Settings = struct {
     dirty: bool = false,
     /// Which face the pane shows; the JSON face is the same settings as one document.
     mode: SettingsMode = .form,
+    /// Which card the rail put on screen.
+    section: Section = .agent,
+    /// Which language the pane's copy is in; the toggle in the head switches it.
+    language: Language = .id,
+    /// The last connection test: "belum diuji" until the button proves the endpoint and the key.
+    test_state: TestState = .untested,
+    test_message: [160:0]u8 = [_:0]u8{0} ** 160,
+    test_len: usize = 0,
     /// When the coalesced save is due, on the wall clock in ms; null means nothing is scheduled.
     auto_due_ms: ?i64 = null,
     /// A pause this long counts as done typing. Zero sends on the next frame, which is what a test drives.
@@ -150,8 +167,13 @@ pub const Settings = struct {
     mcp_stdio_len: usize = 0,
     notice: [160:0]u8 = [_:0]u8{0} ** 160,
     notice_len: usize = 0,
-    tools: [8]Tool = undefined,
+    tools: [16]Tool = undefined,
     tool_count: usize = 0,
+    /// The tools this agent may NOT use, by name; nothing off means every one, which is the default.
+    tool_off: [16][48:0]u8 = [_][48:0]u8{[_:0]u8{0} ** 48} ** 16,
+    tool_off_count: usize = 0,
+    /// A list that names no tool at all: the agent runs with none, which a document spells `[]`.
+    tool_off_all: bool = false,
     /// The same settings as one JSON document: paste a whole config, or copy this one out.
     json: [1536:0]u8 = [_:0]u8{0} ** 1536,
     json_len: usize = 0,
@@ -169,6 +191,8 @@ pub const Settings = struct {
         vendor_len: usize = 0,
         model: [128:0]u8 = [_:0]u8{0} ** 128,
         model_len: usize = 0,
+        /// Whether the backend has a key stored for this agent: a flag, never the key.
+        key_set: bool = false,
 
         pub fn text(self: *const Model) []const u8 {
             return self.name[0..self.name_len];
@@ -193,6 +217,16 @@ pub const Settings = struct {
 
     pub fn modelText(self: *const Settings) []const u8 {
         return self.model[0..self.model_len];
+    }
+
+    fn rememberToolOff(self: *Settings, name: []const u8) void {
+        if (self.tool_off_count >= self.tool_off.len or name.len == 0) return;
+        if (!self.toolEnabled(name)) return;
+        const slot = &self.tool_off[self.tool_off_count];
+        const length = @min(name.len, slot.len - 1);
+        @memcpy(slot[0..length], name[0..length]);
+        slot[length] = 0;
+        self.tool_off_count += 1;
     }
 
     pub fn baseText(self: *const Settings) []const u8 {
@@ -265,6 +299,31 @@ pub const Settings = struct {
 
     pub fn jsonText(self: *const Settings) []const u8 {
         return self.json[0..self.json_len];
+    }
+
+    /// Whether this agent may use one tool: everything is on until someone turns one off.
+    pub fn toolEnabled(self: *const Settings, name: []const u8) bool {
+        if (self.tool_off_all) return false;
+        for (self.tool_off[0..self.tool_off_count]) |off| {
+            if (std.mem.eql(u8, std.mem.sliceTo(&off, 0), name)) return false;
+        }
+        return true;
+    }
+
+    pub fn testText(self: *const Settings) []const u8 {
+        return self.test_message[0..self.test_len];
+    }
+
+    /// Whether the agent the form is showing has a key stored, so the pane can say so without ever holding one.
+    pub fn keyExists(self: *const Settings) bool {
+        for (self.modelsView()) |model| {
+            if (std.mem.eql(u8, model.text(), self.modelText())) return model.key_set;
+        }
+        return false;
+    }
+
+    pub fn toolsView(self: *const Settings) []const Tool {
+        return self.tools[0..self.tool_count];
     }
 
     pub fn modelsView(self: *const Settings) []const Model {
@@ -361,6 +420,10 @@ pub const ViewModel = struct {
     /// One field per editable setting, in the order of `settings_fields`.
     settings_boxes: [settings_fields.len]input.Field = undefined,
     settings_ctxs: [settings_fields.len]SettingsCtx = undefined,
+    /// One click target per rail item, so a section is chosen without a closure.
+    rail_ctxs: [5]ChoiceCtx = undefined,
+    /// One click target per tool row in the pane's Tools card.
+    tool_ctxs: [16]ChoiceCtx = undefined,
     settings_json: input.Field = undefined,
     /// The model the open chat asks, as the backend reports it.
     showing_model: [64:0]u8 = [_:0]u8{0} ** 64,
@@ -468,6 +531,8 @@ pub const ViewModel = struct {
         self.field.bind();
         for (&self.line_ctxs, 0..) |*ctx, index| ctx.* = .{ .vm = self, .line = index };
         for (&self.effort_ctxs, 0..) |*ctx, index| ctx.* = .{ .vm = self, .index = index };
+        for (&self.rail_ctxs, 0..) |*ctx, index| ctx.* = .{ .vm = self, .index = index };
+        for (&self.tool_ctxs, 0..) |*ctx, index| ctx.* = .{ .vm = self, .index = index };
         for (&self.thinking_ctxs, 0..) |*ctx, index| ctx.* = .{ .vm = self, .index = index };
         inline for (settings_fields, 0..) |entry, index| {
             self.settings_ctxs[index] = .{ .vm = self, .which = @enumFromInt(index) };
@@ -888,6 +953,10 @@ pub const ViewModel = struct {
             .tools => if (answer.ok()) self.readTools(answer.body) else {},
             .save => if (answer.ok()) self.settingsSaved(answer.body) else self.settingsRefused(),
             .switch_model => if (answer.ok()) self.readSwitched(answer.body) else self.refuse(answer),
+            .test_agent => if (answer.ok()) self.readTest(answer.body) else {
+                self.settings.test_state = .failed;
+                self.settings.test_len = putInto(self.settings.test_message[0..], "the backend did not answer");
+            },
             // The run ends when the stream says so; this answer only says the request was taken.
             .cancel => if (answer.ok()) self.say("stopping the run…", .{}) else self.refuse(answer),
             .send => if (answer.status == 202) {
@@ -1106,9 +1175,43 @@ pub const ViewModel = struct {
         });
     }
 
+    /// One tool turned off, or back on: the list is the agent's, so it is saved like any other field.
+    pub fn toggleAgentTool(self: *ViewModel, name: []const u8) void {
+        // Everything was off: turning one on leaves exactly the others off, which is what the list has to say.
+        if (self.settings.tool_off_all) {
+            self.settings.tool_off_all = false;
+            self.settings.tool_off_count = 0;
+            for (self.settings.toolsView()) |tool| {
+                const other = tool.name[0..tool.name_len];
+                if (!std.mem.eql(u8, other, name)) self.settings.rememberToolOff(other);
+            }
+            self.markEdited(true);
+            return;
+        }
+        if (self.settings.toolEnabled(name)) {
+            self.settings.tool_off_all = false;
+            self.settings.rememberToolOff(name);
+        } else {
+            var at: usize = 0;
+            while (at < self.settings.tool_off_count) : (at += 1) {
+                if (!std.mem.eql(u8, std.mem.sliceTo(&self.settings.tool_off[at], 0), name)) continue;
+                var shift = at;
+                while (shift + 1 < self.settings.tool_off_count) : (shift += 1) {
+                    self.settings.tool_off[shift] = self.settings.tool_off[shift + 1];
+                }
+                self.settings.tool_off_count -= 1;
+                if (self.settings.tool_off_count == 0) self.settings.tool_off_all = false;
+                break;
+            }
+        }
+        self.markEdited(true);
+    }
+
     /// An edit to the draft: what the backend runs is stale now, and a pause is what commits it.
     fn markEdited(self: *ViewModel, immediate: bool) void {
         if (self.settings.notice_kind == .err) self.saySettings(.info, "the next pause saves it", .{});
+        // The connection was proven against the old values: the status line says so again.
+        if (self.settings.test_state == .ok or self.settings.test_state == .failed) self.settings.test_state = .stale;
         self.settings.dirty = true;
         self.settings.auto_due_ms = wallMs(self.io) + if (immediate) 0 else self.settings.debounce_ms;
     }
@@ -1132,6 +1235,83 @@ pub const ViewModel = struct {
         self.settings.dirty = false;
         self.settings.auto_due_ms = null;
         self.readBackendSettings();
+    }
+
+    /// The language toggle: one click switches every word the pane says.
+    pub fn setLanguage(self: *ViewModel, language: Language) void {
+        self.settings.language = language;
+    }
+
+    /// The rail, by the index of the item that was clicked.
+    pub fn selectSectionIndex(self: *ViewModel, index: usize) void {
+        if (index > @intFromEnum(Section.tools)) return;
+        self.selectSection(@enumFromInt(index));
+    }
+
+    /// The rail: one card at a time, so a pane this tall never becomes a scavenger hunt.
+    pub fn selectSection(self: *ViewModel, section: Section) void {
+        self.settings.section = section;
+        glinlandui.frame.setFocus(settings_fields[0].id);
+    }
+
+    /// `Ganti key` empties the draft and puts the caret in it; the key already stored stays until a save names another.
+    pub fn gantiKey(self: *ViewModel) void {
+        self.settings.api_key_len = 0;
+        glinlandui.frame.setFocus(settings_fields[2].id);
+    }
+
+    /// `+ Agent baru`: one more entry that copies this form, saved the way every other edit is.
+    pub fn addAgent(self: *ViewModel) void {
+        if (self.work != null) return self.commitAgent();
+        self.commitAgent();
+    }
+
+    fn commitAgent(self: *ViewModel) void {
+        const models = self.settings.modelsView();
+        if (models.len >= self.settings.models.len) return self.saySettings(.err, "paling banyak delapan agent", .{});
+        const name = nextAgentName(models);
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const form = self.formModel(arena.allocator());
+        const grown = wire.withAgent(self.settings_arena.allocator(), self.settings_models, name, form) catch
+            return self.saySettings(.err, "the new agent could not be prepared", .{});
+        self.settings_models = grown;
+        self.settings.model_len = putInto(self.settings.model[0..], name);
+        self.settings.section = .agent;
+        self.markEdited(true);
+        self.saySettings(.info, "menambah agent {s}", .{name});
+    }
+
+    /// `Uji koneksi`: one tiny completion through this agent, answered by the backend.
+    pub fn testConnection(self: *ViewModel) void {
+        const pending = self.beginJob(.test_agent) orelse return;
+        const arena = pending.arena();
+        const quoted = quote(arena, self.settings.modelText()) catch {
+            self.abandon(pending);
+            return;
+        };
+        const body = std.fmt.allocPrint(arena, "{{\"agent\":{s}}}", .{quoted}) catch {
+            self.abandon(pending);
+            return;
+        };
+        pending.request = .{ .method = "POST", .path = "/api/config/test", .body = body };
+        pending.start(self.transport);
+        self.pump.set(true);
+        self.settings.test_state = .testing;
+        self.settings.test_len = putInto(self.settings.test_message[0..], "");
+    }
+
+    /// What the test said: the vendor's own words when it did not answer, and a plain ok when it did.
+    fn readTest(self: *ViewModel, body: []const u8) void {
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const outcome = wire.testOutcome(arena.allocator(), body) catch {
+            self.settings.test_state = .failed;
+            self.settings.test_len = putInto(self.settings.test_message[0..], "the answer was not what this app expects");
+            return;
+        };
+        self.settings.test_state = if (outcome.ok) .ok else .failed;
+        self.settings.test_len = putInto(self.settings.test_message[0..], outcome.message);
     }
 
     /// A model chip inside the pane fills the field, and the fill is the change.
@@ -1168,6 +1348,20 @@ pub const ViewModel = struct {
         return if (steps >= 1 and steps <= 64) steps else null;
     }
 
+    /// The tools this agent may use, by name; an empty list means all of them and is what the document carries.
+    fn enabledTools(self: *const ViewModel, allocator: std.mem.Allocator) []const []const u8 {
+        if (self.settings.tool_off_count == 0 and !self.settings.tool_off_all) return &.{};
+        const names = allocator.alloc([]const u8, self.settings.tool_count) catch return &.{};
+        var at: usize = 0;
+        for (self.settings.tools[0..self.settings.tool_count]) |entry| {
+            const name = entry.name[0..entry.name_len];
+            if (!self.settings.toolEnabled(name)) continue;
+            names[at] = name;
+            at += 1;
+        }
+        return names[0..at];
+    }
+
     /// What a provider name means to this window, and the one it shows when it is not one it knows.
     fn providerOf(name: []const u8) Provider {
         return std.meta.stringToEnum(Provider, name) orelse .scripted;
@@ -1200,7 +1394,7 @@ pub const ViewModel = struct {
         // Both faces save the same thing: the form's entry laid over the backend's document, so nothing is lost between them.
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
-        const form = self.formModel();
+        const form = self.formModel(arena.allocator());
         const text = wire.documentWithForm(arena.allocator(), form.name, self.settings_models, self.settings_servers, form, false) catch
             return self.saySettings(.err, "that change could not be written as a settings document", .{});
         const patch = wire.patch(arena.allocator(), text) catch
@@ -1244,7 +1438,7 @@ pub const ViewModel = struct {
     fn rebuildDocument(self: *ViewModel) void {
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
-        const form = self.formModel();
+        const form = self.formModel(arena.allocator());
         const written = wire.documentWithForm(arena.allocator(), form.name, self.settings_models, self.settings_servers, form, true) catch return;
         self.settings.json_len = putInto(self.settings.json[0..], written);
     }
@@ -1471,6 +1665,16 @@ pub const ViewModel = struct {
             self.settings.models[index].name_len = putInto(self.settings.models[index].name[0..], entry.name);
             self.settings.models[index].vendor_len = putInto(self.settings.models[index].vendor[0..], entry.provider);
             self.settings.models[index].model_len = putInto(self.settings.models[index].model[0..], if (entry.model.len > 0) entry.model else entry.name);
+            self.settings.models[index].key_set = entry.api_key_set;
+            // A read that lands while someone is clicking must not undo the click: the form keeps its own list.
+            if (!opts.keep_form and entry.name.len > 0 and std.mem.eql(u8, entry.name, if (current) |value| value.name else "")) {
+                self.settings.tool_off_count = 0;
+                self.settings.tool_off_all = false;
+                if (entry.tools_set) {
+                    if (entry.tools.len == 0) self.settings.tool_off_all = true;
+                    for (entry.tools) |tool_name| self.settings.rememberToolOff(tool_name);
+                }
+            }
         }
         if (!opts.keep_json) self.settings.json_len = self.writeDocument(read);
         self.settings.mcp_http_len = putInto(self.settings.mcp_http[0..], read.mcp.http);
@@ -1484,9 +1688,11 @@ pub const ViewModel = struct {
     }
 
     /// The form as one entry of the document: what the JSON face shows, so the two faces cannot disagree.
-    fn formModel(self: *const ViewModel) wire.FormModel {
+    fn formModel(self: *const ViewModel, allocator: std.mem.Allocator) wire.FormModel {
         const budget = std.mem.trim(u8, self.settings.budgetText(), " \t");
         return .{
+            .tools = self.enabledTools(allocator),
+            .tools_set = self.settings.tool_off_count > 0 or self.settings.tool_off_all,
             .name = self.settings.modelText(),
             .model = std.mem.trim(u8, self.settings.vendorModelText(), " \t"),
             .provider = @tagName(self.settings.provider),
@@ -1504,7 +1710,7 @@ pub const ViewModel = struct {
     fn writeDocument(self: *ViewModel, read: wire.Settings) usize {
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
-        const form = self.formModel();
+        const form = self.formModel(arena.allocator());
         const default_model = if (form.name.len > 0) form.name else read.model;
         const pretty = wire.documentWithForm(arena.allocator(), default_model, self.settings_models, self.settings_servers, form, true) catch "";
         if (pretty.len > 0 and pretty.len < self.settings.json.len) return putInto(self.settings.json[0..], pretty);
@@ -1712,4 +1918,17 @@ test "a chat is remembered across a sidebar refresh by its id" {
 
     vm.remember("s_42");
     try std.testing.expectEqualStrings("s_42", vm.wantedId());
+}
+
+/// The name `+ Agent baru` gives the entry it copies: the first `agent-N` the document does not already carry.
+fn nextAgentName(models: []const Settings.Model) []const u8 {
+    const names = [_][]const u8{ "agent-2", "agent-3", "agent-4", "agent-5", "agent-6", "agent-7", "agent-8" };
+    for (names) |candidate| {
+        var taken = false;
+        for (models) |model| {
+            if (std.mem.eql(u8, model.text(), candidate)) taken = true;
+        }
+        if (!taken) return candidate;
+    }
+    return "agent-2";
 }

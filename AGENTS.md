@@ -178,6 +178,11 @@ this repo stays small because every tool earns its description.
   data directory, not per chat, and it has no FTS5 (the vendored amalgamation may not compile it in) — every word
   becomes `LIKE '%word%' ESCAPE '\'`, so `%` and `_` in a search are the characters typed, not wildcards. `limit`
   is capped at 50, `total_count` says what the page left out.
+- **An agent may carry its own tool list.** `agents.<name>.tools` names built-ins; a missing key means every tool and
+  `[]` means none. `App.apply` turns that list into a bit mask per model row (`App.toolsFor`) and `App.exposedFor`
+  filters the run's registry by it, so a restricted agent's prompt is smaller and its `command` is really absent. A
+  name that is not a built-in is refused with `error.UnknownTool` instead of being dropped silently; the catalog
+  browsers stay reachable either way.
 - **An MCP tool is not in the prompt.** MCP can add dozens of tools, so they live in `agent/catalog.zig` and reach
   the model through `search_tool` → `view_tool` → `call_tool`; `App.exposedTools` adds those three only when the
   catalog is non-empty, so a bare config exposes the ten built-ins and nothing more. A tool found on server `fs`

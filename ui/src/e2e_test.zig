@@ -59,6 +59,11 @@ const Stub = struct {
     unwritable: bool = false,
     /// The model refused the call: the stream carries the reason as an error turn, then a failed end.
     refused: bool = false,
+    /// How many connection tests the pane asked for, and with which agent.
+    tested: usize = 0,
+    /// The agents a save last sent, echoed back like a real backend: what the pane reads after its own write.
+    agents_body: [4096]u8 = [_]u8{0} ** 4096,
+    agents_len: usize = 0,
     /// A run is still going when the script ends, so the window stays in its working state.
     still_running: bool = false,
     /// A second turn while the first runs is kept by the backend rather than started now.
@@ -79,6 +84,10 @@ const Stub = struct {
         if (std.mem.eql(u8, request.path, "/api/config")) {
             if (std.mem.eql(u8, request.method, "PATCH")) return self.patch(arena, request.body);
             return self.config(arena);
+        }
+        if (std.mem.eql(u8, request.path, "/api/config/test")) {
+            self.tested += 1;
+            return .{ .status = 200, .body = "{\"ok\":true,\"agent\":\"gpt-4o-mini\",\"message\":\"ok\"}" };
         }
         if (std.mem.eql(u8, request.path, "/api/tools")) {
             return .{ .status = 200, .body = "{\"tools\":[{\"name\":\"command\",\"description\":\"run one shell command\",\"parameters\":{}}]}" };
@@ -123,7 +132,7 @@ const Stub = struct {
         else
             std.fmt.allocPrint(
                 arena,
-                "\"gpt-4o-mini\":{{\"provider\":\"openai\",\"base_url\":\"https://api.openai.com/v1\",\"max_steps\":8,\"shell_timeout_sec\":30{s}}},\"gpt-5\":{{\"provider\":\"anthropic\",\"model\":\"claude-sonnet-4-5\",\"base_url\":\"https://api.anthropic.com/v1\",\"max_steps\":8,\"shell_timeout_sec\":30}}",
+                "\"gpt-4o-mini\":{{\"provider\":\"openai\",\"base_url\":\"https://api.openai.com/v1\",\"max_steps\":8,\"shell_timeout_sec\":30,\"api_key_set\":true{s}}},\"gpt-5\":{{\"provider\":\"anthropic\",\"model\":\"claude-sonnet-4-5\",\"base_url\":\"https://api.anthropic.com/v1\",\"max_steps\":8,\"shell_timeout_sec\":30}}",
                 .{self.knobsJson(arena)},
             ) catch "";
         return std.fmt.allocPrint(
@@ -154,6 +163,11 @@ const Stub = struct {
             agents: ?std.json.Value = null,
         };
         if (std.json.parseFromSliceLeaky(Asked, arena, body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true })) |asked| {
+            if (asked.agents) |agents| {
+                var written = std.Io.Writer.fixed(&self.agents_body);
+                std.json.Stringify.value(agents, .{}, &written) catch {};
+                self.agents_len = written.end;
+            }
             self.model_len = @min(asked.model.len, self.model.len);
             @memcpy(self.model[0..self.model_len], asked.model[0..self.model_len]);
             // A key is write-only: the backend keeps it, and a change that names none keeps the one it has.
@@ -930,6 +944,23 @@ test "the window is a sidebar beside the conversation, with the composer underne
     try std.testing.expect(transcript.height > 200);
 }
 
+/// Click one settings field: the rail picks the card it lives on, then the click lands on the field itself.
+fn clickField(booted: anytype, id: []const u8) !void {
+    const card: usize = if (std.mem.startsWith(u8, id, "settings.api_key") or std.mem.startsWith(u8, id, "settings.base_url"))
+        1
+    else if (std.mem.startsWith(u8, id, "settings.max_steps") or std.mem.startsWith(u8, id, "settings.reasoning_effort"))
+        2
+    else if (std.mem.startsWith(u8, id, "settings.thinking"))
+        3
+    else
+        0;
+    var buffer: [40]u8 = undefined;
+    const rail = std.fmt.bufPrint(&buffer, "app.settings.rail.{d}", .{card}) catch return;
+    try booted.driver.click(rail);
+    booted.driver.frame();
+    try booted.driver.click(id);
+}
+
 test "settings shows what the backend uses, and an edit saves itself after the pause" {
     var stub = Stub{};
     var booted = try boot(&stub);
@@ -945,20 +976,11 @@ test "settings shows what the backend uses, and an edit saves itself after the p
     try std.testing.expect(booted.driver.hasText("gpt-4o-mini"));
     // There is no Save button: the head reports what the save is doing instead.
     try std.testing.expect(!booted.driver.exists("app.settings.save"));
-    try std.testing.expect(booted.driver.hasText("saved"));
-
-    // MCP and Tools sit below the fold of a form this long: point at the pane, scroll to them, then come back.
-    try booted.driver.click("settings.max_steps");
-    booted.driver.scroll(0, 800);
-    try std.testing.expect(booted.driver.hasText("HTTP"));
-    try std.testing.expect(booted.driver.hasText("http://127.0.0.1:8791/mcp"));
-    try std.testing.expect(booted.driver.hasText("stdio"));
-    try std.testing.expect(booted.driver.hasText("agent-pabrik mcp"));
-    try std.testing.expect(booted.driver.hasText("command — run one shell command"));
-    booted.driver.scroll(0, -800);
 
     // The key field is write-only, so it starts empty; nothing leaves until the typing pauses.
-    try booted.driver.click("settings.api_key");
+    try booted.driver.click("app.settings.rail.1");
+    booted.driver.frame();
+    try clickField(&booted, "settings.api_key");
     try booted.driver.typeText("sk-test");
     try std.testing.expectEqual(@as(usize, 0), stub.patches);
     try std.testing.expectEqual(ui.view_model.SaveState.pending, booted.app.vm.settings.saveState());
@@ -971,7 +993,6 @@ test "settings shows what the backend uses, and an edit saves itself after the p
     try std.testing.expectEqual(@as(usize, 1), stub.patches);
     try std.testing.expect(std.mem.indexOf(u8, stub.patch_body[0..stub.patch_len], "sk-test") != null);
     try std.testing.expect(std.mem.indexOf(u8, stub.patch_body[0..stub.patch_len], "\"provider\":\"openai\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, booted.app.vm.settings.noticeText(), "saved") != null);
     try std.testing.expect(!booted.app.vm.settings.dirty);
     try std.testing.expectEqual(ui.view_model.SaveState.idle, booted.app.vm.settings.saveState());
 }
@@ -987,14 +1008,16 @@ test "the thinking knobs are set from the settings form and reach the backend" {
     try settle(booted.app, &booted.driver);
 
     // The pane names the knobs, so a person can find them without reading the JSON face.
-    try booted.driver.click("settings.max_steps");
-    booted.driver.scroll(0, 800);
-    try std.testing.expect(booted.driver.hasText("Reasoning effort — low / medium / high (openai)"));
-    try std.testing.expect(booted.driver.hasText("Thinking — on / auto / off (anthropic)"));
+    try booted.driver.click("app.settings.rail.2");
+    booted.driver.frame();
+    try std.testing.expect(booted.driver.hasText("Reasoning effort"));
+    try booted.driver.click("app.settings.rail.3");
+    booted.driver.frame();
+    try std.testing.expect(booted.driver.hasText("Thinking"));
 
     // The effort, typed where the pane says it goes, is what the backend is asked to save.
     booted.app.vm.settings.debounce_ms = 0;
-    try booted.driver.click("settings.reasoning_effort");
+    try clickField(&booted, "settings.reasoning_effort");
     try booted.driver.typeText("high");
     try std.testing.expectEqualStrings("high", booted.app.vm.settings.effortText());
     booted.app.vm.settings.auto_due_ms = wallNow();
@@ -1002,10 +1025,12 @@ test "the thinking knobs are set from the settings form and reach the backend" {
     try std.testing.expect(std.mem.indexOf(u8, stub.patch_body[0..stub.patch_len], "\"reasoning_effort\":\"high\"") != null);
 
     // The switch and the budget are the Anthropic half: both ride in the same document.
-    try booted.driver.click("settings.thinking");
+    try booted.driver.click("app.settings.rail.3");
+    booted.driver.frame();
+    try clickField(&booted, "settings.thinking");
     try booted.driver.typeText("on");
     try std.testing.expectEqualStrings("on", booted.app.vm.settings.thinkingText());
-    try booted.driver.click("settings.thinking_budget");
+    try clickField(&booted, "settings.thinking_budget");
     try booted.driver.typeText("8192");
     try std.testing.expectEqualStrings("8192", booted.app.vm.settings.budgetText());
     booted.app.vm.settings.auto_due_ms = wallNow();
@@ -1023,13 +1048,12 @@ test "the effort chips offer what the model publishes, and a typed value still w
 
     try booted.driver.click("app.settings");
     try settle(booted.app, &booted.driver);
-    try booted.driver.click("settings.max_steps");
-    booted.driver.scroll(0, 800);
+    try booted.driver.click("app.settings.rail.2");
+    booted.driver.frame();
 
-    // The entry is an ordinary chat-completions model, so the chips are the three every reasoning vendor takes.
+    // The entry is an ordinary chat-completions model, so the segments are the four every reasoning vendor takes.
     try std.testing.expect(booted.driver.exists("app.settings.effort.0"));
     try std.testing.expect(booted.driver.exists("app.settings.effort.2"));
-    try std.testing.expect(booted.driver.hasText("known"));
 
     booted.app.vm.settings.debounce_ms = 0;
     try booted.driver.click("app.settings.effort.2");
@@ -1039,7 +1063,7 @@ test "the effort chips offer what the model publishes, and a typed value still w
     try std.testing.expect(std.mem.indexOf(u8, stub.patch_body[0..stub.patch_len], "\"reasoning_effort\":\"high\"") != null);
 
     // The chips are a shortcut, not a gate: a value no catalog lists is typed straight into the field and saved.
-    try booted.driver.click("settings.reasoning_effort");
+    try clickField(&booted, "settings.reasoning_effort");
     try booted.driver.typeText("x");
     try std.testing.expectEqualStrings("highx", booted.app.vm.settings.effortText());
     booted.app.vm.settings.auto_due_ms = wallNow();
@@ -1058,8 +1082,8 @@ test "an agent is named by its key and asks a model of its own" {
     try settle(booted.app, &booted.driver);
 
     // The pane shows both halves: the name a chat picks, and the model that name asks.
-    try std.testing.expect(booted.driver.hasText("Agent name — the key a chat picks"));
-    try std.testing.expect(booted.driver.hasText("Model — the model name this agent asks"));
+    try std.testing.expect(booted.driver.hasText("Nama agent"));
+    try std.testing.expect(booted.driver.hasText("Model"));
     try std.testing.expectEqualStrings("gpt-4o-mini", booted.app.vm.settings.vendorModelText());
 
     // Two agents may share one model, so the model is a field of its own: a save states it, and the name is untouched.
@@ -1069,7 +1093,9 @@ test "an agent is named by its key and asks a model of its own" {
     try settleAutosave(booted.app, &booted.driver);
 
     const body = stub.patch_body[0..stub.patch_len];
-    try std.testing.expect(std.mem.indexOf(u8, body, "\"gpt-4o-mini\":{\"provider\":\"openai\",\"model\":\"deepseek-v4.1-flash\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"gpt-4o-mini\":{") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"provider\":\"openai\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"model\":\"deepseek-v4.1-flash\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "\"model\":\"gpt-4o-mini\",\"agents\"") != null);
 }
 
@@ -1099,7 +1125,8 @@ test "the settings JSON is a face of its own, and the agent picker switches this
     // Each model keeps its own vendor and endpoint in the document, and no key is ever written there.
     try std.testing.expect(std.mem.indexOf(u8, document, "\"provider\": \"anthropic\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, document, "claude-sonnet-4-5") != null);
-    try std.testing.expect(std.mem.indexOf(u8, document, "api_key") == null);
+    try std.testing.expect(std.mem.indexOf(u8, document, "\"api_key\":") == null);
+    try std.testing.expect(std.mem.indexOf(u8, document, "\"api_key_set\": true") != null);
 
     // A document that is not JSON never leaves the window, and the head says so.
     booted.app.vm.settings.debounce_ms = 0;
@@ -1109,7 +1136,7 @@ test "the settings JSON is a face of its own, and the agent picker switches this
     try std.testing.expectEqual(@as(usize, 0), stub.patches);
     try std.testing.expect(std.mem.indexOf(u8, booted.app.vm.settings.noticeText(), "not a JSON") != null);
     try std.testing.expectEqual(ui.view_model.SaveState.invalid, booted.app.vm.settings.saveState());
-    try std.testing.expect(booted.driver.hasText("not saved"));
+    try std.testing.expect(booted.driver.hasText("tidak tersimpan"));
 
     // One that is: the same pause sends what the document names.
     booted.app.vm.setJsonValue("{\"model\":\"gpt-5\"}");
@@ -1205,7 +1232,7 @@ test "a key typed into the form survives the save that it causes" {
     booted.app.vm.settings.debounce_ms = 0;
 
     // Half a key, then the pause that saves it.
-    try booted.driver.click("settings.api_key");
+    try clickField(&booted, "settings.api_key");
     try booted.driver.typeText("sk-te");
     booted.app.vm.settings.auto_due_ms = wallNow();
     try settleAutosave(booted.app, &booted.driver);
@@ -1233,7 +1260,7 @@ test "a draft the backend would refuse is never sent, and Reload brings the form
 
     // Something the backend would answer 422 to is caught here, and nothing is sent.
     booted.app.vm.settings.debounce_ms = 0;
-    try booted.driver.click("settings.max_steps");
+    try clickField(&booted, "settings.max_steps");
     try booted.driver.typeText("x");
     try std.testing.expect(booted.app.vm.settings.dirty);
     booted.app.vm.settings.auto_due_ms = wallNow();
@@ -1262,7 +1289,7 @@ test "a key stays stored in the backend and is never echoed when the settings ar
     // Set the key on the model the form shows.
     try booted.driver.click("app.settings");
     try settle(booted.app, &booted.driver);
-    try booted.driver.click("settings.api_key");
+    try clickField(&booted, "settings.api_key");
     try booted.driver.typeText("sk-live");
     try std.testing.expectEqualStrings("sk-live", booted.app.vm.settings.keyText());
     booted.app.vm.settings.debounce_ms = 0;
@@ -1295,7 +1322,7 @@ test "a settings read that lands while a key is being typed does not eat it" {
     // Type half a key, then ask the pane to read the backend again before the pause saves anything.
     try booted.driver.click("app.settings");
     try settle(booted.app, &booted.driver);
-    try booted.driver.click("settings.api_key");
+    try clickField(&booted, "settings.api_key");
     try booted.driver.typeText("sk-li");
     try booted.driver.click("app.settings");
     try settle(booted.app, &booted.driver);
@@ -1319,7 +1346,7 @@ test "the JSON face shows exactly what the form holds, key included" {
     // A key typed in the form is the one thing the backend never echoes — so the JSON face must carry it itself.
     try booted.driver.click("app.settings");
     try settle(booted.app, &booted.driver);
-    try booted.driver.click("settings.api_key");
+    try clickField(&booted, "settings.api_key");
     try booted.driver.typeText("sk-live");
     try std.testing.expectEqualStrings("sk-live", booted.app.vm.settings.keyText());
 
@@ -1358,7 +1385,7 @@ test "a config edit, a new chat, a picker pick and a send are the requests the a
     // The config edit a person makes first: this model's own key, saved with the model it belongs to.
     try booted.driver.click("app.settings");
     try settle(booted.app, &booted.driver);
-    try booted.driver.click("settings.api_key");
+    try clickField(&booted, "settings.api_key");
     try booted.driver.typeText("sk-live");
     booted.app.vm.settings.debounce_ms = 0;
     booted.app.vm.settings.auto_due_ms = wallNow();
@@ -1403,7 +1430,7 @@ test "a key typed into the form reaches a document whose default model names no 
     try std.testing.expectEqualStrings("8", booted.app.vm.settings.stepsText());
     try std.testing.expectEqualStrings("https://api.openai.com/v1", booted.app.vm.settings.baseText());
 
-    try booted.driver.click("settings.api_key");
+    try clickField(&booted, "settings.api_key");
     try booted.driver.typeText("sk-live");
     try std.testing.expectEqualStrings("sk-live", booted.app.vm.settings.keyText());
     // The pause is what sends it; a test drives that pause instead of waiting it out.
@@ -1527,8 +1554,101 @@ test "a save the backend could not write to its file says so in the pane" {
 
     // The values are what the backend runs, but the file that outlives this process was not written.
     try std.testing.expect(std.mem.indexOf(u8, booted.app.vm.settings.noticeText(), "could not write") != null);
-    try std.testing.expect(booted.driver.hasText("not saved"));
+    try std.testing.expect(booted.driver.hasText("tidak tersimpan"));
     try std.testing.expect(!booted.driver.hasText("saved — the next run uses it"));
+}
+
+test "the rail picks the card, and the pane speaks Indonesian or English" {
+    var stub = Stub{};
+    var booted = try boot(&stub);
+    defer booted.driver.deinit();
+    defer booted.app.deinit();
+    try settle(booted.app, &booted.driver);
+
+    try booted.driver.click("app.settings");
+    try settle(booted.app, &booted.driver);
+
+    // The Agent card is the one a person lands on: its fields are there, another card's are not.
+    try std.testing.expect(booted.driver.exists("settings.model"));
+    try std.testing.expect(!booted.driver.exists("settings.api_key"));
+
+    // One click on the rail swaps the card under it.
+    try booted.driver.click("app.settings.rail.1");
+    booted.driver.frame();
+    try std.testing.expect(booted.driver.exists("settings.api_key"));
+    try std.testing.expect(booted.driver.hasText("Koneksi"));
+
+    // The language toggle rewrites every word the pane says, and back again.
+    try booted.driver.click("app.settings.lang.en");
+    booted.driver.frame();
+    try std.testing.expect(booted.driver.hasText("Connection"));
+    try std.testing.expect(booted.driver.hasText("Change key"));
+    try std.testing.expect(!booted.driver.hasText("Koneksi"));
+
+    try booted.driver.click("app.settings.lang.id");
+    booted.driver.frame();
+    try std.testing.expect(booted.driver.hasText("Koneksi"));
+    try std.testing.expect(booted.driver.hasText("Ganti key"));
+}
+
+test "each agent's tools are turned off one by one, and the save says which are left" {
+    var stub = Stub{};
+    var booted = try boot(&stub);
+    defer booted.driver.deinit();
+    defer booted.app.deinit();
+    try settle(booted.app, &booted.driver);
+
+    try booted.driver.click("app.settings");
+    try settle(booted.app, &booted.driver);
+
+    // Every built-in is on until someone says otherwise.
+    try std.testing.expect(booted.app.vm.settings.toolEnabled("command"));
+
+    try booted.driver.click("app.settings.rail.4");
+    booted.driver.frame();
+    try std.testing.expect(booted.driver.exists("app.settings.tool.0"));
+
+    // One click turns that tool off, and the save carries the list that is left.
+    booted.app.vm.settings.debounce_ms = 0;
+    try booted.driver.click("app.settings.tool.0");
+    try std.testing.expect(!booted.app.vm.settings.toolEnabled("command"));
+    booted.app.vm.settings.auto_due_ms = wallNow();
+    try settleAutosave(booted.app, &booted.driver);
+    try std.testing.expect(stub.patches >= 1);
+    try std.testing.expect(std.mem.indexOf(u8, stub.patch_body[0..stub.patch_len], "\"tools\":[]") != null);
+}
+
+test "the pane says a key is stored, tests the connection, and adds an agent" {
+    var stub = Stub{};
+    var booted = try boot(&stub);
+    defer booted.driver.deinit();
+    defer booted.app.deinit();
+    try settle(booted.app, &booted.driver);
+
+    try booted.driver.click("app.settings");
+    try settle(booted.app, &booted.driver);
+
+    // The backend reports that this agent has a key stored; the pane says so and never shows it.
+    try std.testing.expect(booted.app.vm.settings.keyExists());
+    try booted.driver.click("app.settings.rail.1");
+    booted.driver.frame();
+    try std.testing.expectEqualStrings("", booted.app.vm.settings.keyText());
+
+    // Uji koneksi is a real call: one POST through the agent, and the answer is what the line repeats.
+    try booted.driver.click("app.settings.test");
+    try settle(booted.app, &booted.driver);
+    try std.testing.expectEqual(@as(usize, 1), stub.tested);
+    try std.testing.expect(booted.driver.hasText("Tersambung"));
+
+    // + Agent baru copies this agent under a new name, and the save names both.
+    try booted.driver.click("app.settings.rail.0");
+    booted.driver.frame();
+    booted.app.vm.settings.debounce_ms = 0;
+    try booted.driver.click("app.settings.agent_new");
+    booted.app.vm.settings.auto_due_ms = wallNow();
+    try settleAutosave(booted.app, &booted.driver);
+    try std.testing.expect(stub.patches >= 1);
+    try std.testing.expect(std.mem.indexOf(u8, stub.patch_body[0..stub.patch_len], "\"agent-2\"") != null);
 }
 
 test "a run in flight can be stopped from the composer, and the backend hears it" {

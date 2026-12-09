@@ -118,7 +118,9 @@ Ten built-ins, each with a JSON Schema the model sees:
 The file tools resolve a relative path against the session's working directory and accept an absolute one; a read
 stops at 512 KiB / 2000 lines and marks the cut. The plan lives on the session row and is re-read into the system
 prompt **before every step**, so an `update_plan` mid-run is in the very next prompt and outlives a compaction.
-Notes belong to the process's data directory, not to one chat: `save_memory` here, `load_memory` in another
+Every agent may also name the tools it is allowed to use (`"tools": ["read_file", "get_plan"]` in its entry):
+nothing named means every tool, `[]` means none, and the window's Settings pane has a `Tools` card that turns them on
+and off. Notes belong to the process's data directory, not to one chat: `save_memory` here, `load_memory` in another
 session. With an MCP catalog dialled, three more tools browse it — `search_tool`, `view_tool`, `call_tool` — and
 without one they are absent.
 

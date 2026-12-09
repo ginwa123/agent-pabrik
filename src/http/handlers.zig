@@ -247,6 +247,32 @@ pub fn getConfig(_: Context, _: Request, res: Response) !Response {
     return problem.json(res.allocator, try app.settingsJson(res.allocator));
 }
 
+/// POST /api/config/test — one tiny completion through the agent the pane names, so "uji koneksi" proves something.
+pub fn testConfig(ctx: Context, req: Request, res: Response) !Response {
+    const app = attached orelse return problem.respond(res.allocator, 503, "Service Unavailable", "the app is not running");
+    const body = if (req.body.len == 0) TestBody{} else json.parse(TestBody, ctx.allocator, req.body) catch
+        return problem.respond(res.allocator, 400, "Bad Request", "the body is not valid JSON");
+    const named = std.mem.trim(u8, body.agent orelse "", " \t\r\n");
+    const name = if (named.len > 0) named else app.config.model;
+    const result = app.testAgent(ctx.allocator, name);
+
+    var out: std.Io.Writer.Allocating = .init(res.allocator);
+    errdefer out.deinit();
+    try out.writer.writeAll("{\"ok\":");
+    try out.writer.writeAll(if (result.ok) "true" else "false");
+    try out.writer.writeAll(",\"agent\":");
+    try std.json.Stringify.value(name, .{}, &out.writer);
+    try out.writer.writeAll(",\"message\":");
+    try std.json.Stringify.value(result.message, .{}, &out.writer);
+    try out.writer.writeAll("}");
+    return problem.json(res.allocator, try out.toOwnedSlice());
+}
+
+/// The one field a connection test reads: which agent to dial. Empty means the one a new chat starts on.
+const TestBody = struct {
+    agent: ?[]const u8 = null,
+};
+
 pub fn patchConfig(ctx: Context, req: Request, res: Response) !Response {
     const app = attached orelse return problem.respond(res.allocator, 503, "Service Unavailable", "the app is not running");
     if (req.body.len == 0) return problem.respond(res.allocator, 400, "Bad Request", "a settings change needs a JSON body");
@@ -296,6 +322,7 @@ pub fn patchConfig(ctx: Context, req: Request, res: Response) !Response {
         error.McpServerTooLong => "an MCP server value is too long",
         error.InvalidMcpUrl => "an MCP server url must start with http:// or https://",
         error.McpServerTransport => "an MCP server names either a command or a url, never both",
+        error.UnknownTool => "a tool name is not one of this process's built-ins",
     });
     return problem.json(res.allocator, try app.settingsJson(res.allocator));
 }

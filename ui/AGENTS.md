@@ -155,3 +155,15 @@ ui/src/e2e_test.zig      the acceptance path, headless, through the glinlandui D
   never left as a form whose step count is zero, which refuses every save without saying why.
 - **A send is refused while a run is in flight** (`409` from the backend). The model keeps `busy()` true
   until the transcript ends on an assistant turn with no tool calls, so the button is disabled instead.
+
+## Settings is a rail of cards
+
+- The pane is a rail (`Agent`, `Koneksi`, `Perilaku`, `Lanjutan`, `Tools`) and one card at a time: a section is a
+  `view_model.Section`, and the rail click is `selectSectionIndex`. A card owns its own fields; the JSON face is the
+  same document, so a control the form loses is still editable there.
+- Every word the pane says comes from `view.zig`'s `words(vm)`: `words_id` is the Indonesian set the mock spelled,
+  `words_en` the English one, and the head's `ID`/`EN` toggle (`setLanguage`) switches all of it in place.
+- The Tools card toggles one built-in per row against the agent's own list; nothing off means every tool, which is
+  what the document leaves out. A save must never overwrite a list the person is clicking on — `readSettings` keeps
+  the form's own list while `keep_form` is set, exactly as it keeps a half-typed key.
+
